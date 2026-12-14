@@ -3784,6 +3784,13 @@ extension ReceiverViewController {
 
     // MARK: Root
 
+    private func presentCarPlayWallpaperEditor() {
+        var presenter: UIViewController? = self
+        while let next = presenter?.presentedViewController { presenter = next }
+        guard let presenter else { return }
+        presenter.present(QianMuWallpaperFeature.makeViewController(), animated: true)
+    }
+
     fileprivate func rootSettingsPage() -> SettingsPageController {
         page(CWL("设置")) { [unowned self] in
             var connection: [SettingsRow] = [
@@ -3824,7 +3831,10 @@ extension ReceiverViewController {
                     }) { [unowned self] in self.soundPage() },
                     .control(CWL("驾驶位"), icon: ("steeringwheel", .systemTeal), driveControl),
                     .page(CWL("车辆名称与按钮"), icon: ("car.fill", .systemTeal)) { [unowned self] in self.vehiclePage() },
-                    .page(CWL("车把按键（实验）"), icon: ("gamecontroller", QianMuTheme.accent)) { [unowned self] in self.handlebarPage() }
+                    .page(CWL("车把按键（实验）"), icon: ("gamecontroller", QianMuTheme.accent)) { [unowned self] in self.handlebarPage() },
+                    .action(L("ROOT_CARPLAY_WALLPAPER"), icon: ("photo.on.rectangle.angled", .systemPink), detail: { L("SETTINGS_ABOUT_DETAIL") }) { [weak self] in
+                        self?.presentCarPlayWallpaperEditor()
+                    }
                 ]),
                 SettingsSection("电池", [
                     .page("电池与 BMS", icon: ("battery.100", .systemGreen)) { [unowned self] in self.antBMS.settingsPage() }

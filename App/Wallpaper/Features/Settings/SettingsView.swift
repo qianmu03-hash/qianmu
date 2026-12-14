@@ -84,19 +84,6 @@ struct SettingsView: View {
                     .font(.caption)
             }
 
-            Section {
-                Link(destination: URL(string: "https://t.me/linkpass666")!) {
-                    Label(L("SETTINGS_CHANNEL_TELEGRAM"), systemImage: "paperplane")
-                }
-                Link(destination: URL(string: "https://afdian.com/a/linkpass")!) {
-                    Label(L("SETTINGS_DONATE"), systemImage: "heart")
-                }
-            } header: {
-                Text(L("SETTINGS_SECTION_DEVELOPER"))
-            } footer: {
-                Text(L("SETTINGS_CHANNEL_TELEGRAM_SUBTITLE") + " · " + L("SETTINGS_DONATE_SUBTITLE"))
-            }
-
             Section(L("SETTINGS_SECTION_CREDITS")) {
                 Link(destination: URL(string: "https://github.com/lostfnm/hotd0g")!) {
                     Label("lostfnm / hotd0g", systemImage: "link")

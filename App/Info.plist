@@ -57,6 +57,8 @@
 	<string>QianMu 需要使用麦克风，将 Siri 和通话语音传回 iPhone。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>仅在你选择保存收款码时，将图片添加到相册，不读取相册内容。</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>选择照片用于生成 CarPlay 壁纸缓存。</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>TDSWiFiNameDetection</key>

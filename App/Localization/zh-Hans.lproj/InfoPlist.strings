@@ -5,3 +5,4 @@
 
 
 "NSPhotoLibraryAddUsageDescription" = "仅在你选择保存收款码时，将图片添加到相册，不读取相册内容。";
+"NSPhotoLibraryUsageDescription" = "选择照片用于生成 CarPlay 壁纸缓存。";

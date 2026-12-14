@@ -1,6 +1,13 @@
 #include "TDSCarKitCrypto.h"
 #import "DirectAccessoryTransport.h"
 
+// CarPlay 壁纸模块（CarCanvas / hotd0g）
+#import "Wallpaper/Features/Backend/CCContainerQuery.h"
+#import "Wallpaper/Features/Backend/CCContainerScanner.h"
+#import "Wallpaper/Features/Backend/CCLaunchServices.h"
+#import "Wallpaper/Features/Wallpaper/CCBitmapWriter.h"
+#import "Wallpaper/Vendor/hotd0g/Hotd0gShim.h"
+
 #include "ikcp.h"
 
 #include <stdbool.h>
