@@ -1,0 +1,23 @@
+name: Runner probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/probe.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "ubuntu runner ok"; uname -a
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - run: echo "mac runner ok"; sw_vers; xcodebuild -version
