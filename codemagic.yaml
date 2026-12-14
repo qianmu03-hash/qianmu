@@ -1,0 +1,62 @@
+workflows:
+  ios-unsigned:
+    name: QianMu 未签名 IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    environment:
+      vars:
+        # 与原包一致，覆盖安装不丢车辆记录与 Wi-Fi 预设
+        TDS_BUNDLE_IDENTIFIER: com.Jan.Crelay
+        # 在 Codemagic 的 Environment variables 里建一组 qianmu 变量，放这三项（base64）
+        MFI_CERT_P7B_B64: $MFI_CERT_P7B_B64
+        MFI_LEAF_CER_B64: $MFI_LEAF_CER_B64
+        MFI_KEY_X963_B64: $MFI_KEY_X963_B64
+    scripts:
+      - name: 显示工具链
+        script: |
+          xcodebuild -version
+          swift --version
+          python3 --version
+      - name: 放入 MFi 配件身份
+        script: |
+          mkdir -p App/BundledIdentity
+          if [ -n "${MFI_CERT_P7B_B64:-}" ]; then
+            echo "$MFI_CERT_P7B_B64" | base64 --decode > App/BundledIdentity/certificate.p7b
+            echo "$MFI_LEAF_CER_B64" | base64 --decode > App/BundledIdentity/leaf.cer
+            echo "$MFI_KEY_X963_B64" | base64 --decode > App/BundledIdentity/private.x963
+            ls -l App/BundledIdentity
+          else
+            echo "未配置 MFi 身份，跳过（App 可装，真车 CarPlay 认证会失败）"
+          fi
+      - name: 生成 Xcode 工程
+        script: python3 Tools/generate_project.py
+      - name: 编译
+        script: |
+          set -o pipefail
+          xcodebuild \
+            -project TDSCarKit.xcodeproj \
+            -scheme TDSCarKit \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/source \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            build 2>&1 | tee build.log | tail -n 200
+      - name: 打未签名 IPA
+        script: |
+          APP_DIR="$(find build/source/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+          test -n "$APP_DIR"
+          echo "app: $APP_DIR"
+          mkdir -p Payload
+          cp -R "$APP_DIR" Payload/
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_DIR/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_DIR/Info.plist"
+          zip -qry QianMu-unsigned.ipa Payload
+          shasum -a 256 QianMu-unsigned.ipa
+    artifacts:
+      - QianMu-unsigned.ipa
+      - build.log
