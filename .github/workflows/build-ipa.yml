@@ -15,7 +15,7 @@ concurrency:
 jobs:
   ipa:
     name: QianMu iOS build (unsigned)
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     env:
       # 保持与原包一致的 Bundle ID，装上去能覆盖老版本、车辆记录与 Wi-Fi 预设不丢
