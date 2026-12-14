@@ -169,3 +169,24 @@ CLIENT_INFO fields) were cross-checked against zanderp/open-cfmoto
 (https://github.com/zanderp/open-cfmoto, AGPL-3.0-or-later). Implemented
 independently on CarWithin's existing PxcConnection / CfmotoOutput (iOS) and
 TailingConnection (Android) stacks; subject to real-vehicle verification.
+
+CarCanvas / CarPlay wallpaper cache editor (GPL-3.0-or-later)
+------------------------------------------------------------
+The wallpaper cache editor under App/Wallpaper (CPBitmap templates, cache
+discovery, backup/history/edit staging, cache writer, SwiftUI views, settings
+and log viewer) is adapted from LinkPass888/CarCanvas 3.0.2
+(https://github.com/LinkPass888/CarCanvas), which credits the original
+Dcsyhi1998/CarCanvas. The source is licensed GPL-3.0-or-later; the complete
+license text is bundled as App/Wallpaper/LICENSES/CarCanvas-GPL-3.0.txt.
+Local changes: integrated into QianMu's CarPlay receiver app, restored iOS 16
+API compatibility for a few SwiftUI calls, merged localized strings into the
+QianMu string catalog, and removed the original author's donation/Telegram
+links from the in-app settings screen. The upstream credit links remain.
+
+hotd0g sandbox access shim (GPL-3.0-or-later)
+---------------------------------------------
+App/Wallpaper/Vendor/hotd0g/Hotd0gShim.[hm] is based on hotd0g by Simon
+Münch (lostfnm), https://github.com/lostfnm/hotd0g, licensed
+GPL-3.0-or-later. The complete license text is bundled as
+App/Wallpaper/LICENSES/hotd0g-GPL-3.0.txt. hotd0g provides sandbox access for
+the CarPlayWallpaper container without requiring an App Group entitlement.

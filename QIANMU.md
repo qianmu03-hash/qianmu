@@ -66,3 +66,17 @@ Bundle ID 固定为 `com.Jan.Crelay`，覆盖安装不会丢车辆记录和 Wi-F
 | 公众号 | 粤型社 |
 | 抖音 | 型格小盆友 |
 | 店铺 | 千慕淘 |
+
+## CarPlay 壁纸（集成自 CarCanvas）
+
+设置 → CarPlay → CarPlay 壁纸，可以替换 CarPlay 系统壁纸缓存：
+
+- 壁纸模块来自 LinkPass888/CarCanvas（GPL-3.0-or-later），使用 hotd0g 沙盒访问，
+  **不需要 App Group 签名**，普通免费 Apple ID 重签即可使用。
+- 先在车机 CarPlay「设置 → 壁纸」里逐个切换 6 张图案壁纸以生成系统缓存，
+  再打开「设置 → CarPlay → CarPlay 壁纸」；列表会显示识别到的
+  `CARWallpaper*-Light/Dark*.cpbitmap`。
+- 每张缓存单独「替换」选照片 → 裁剪 → 「应用」→ 自动注销重载；重新连接 CarPlay 后生效。
+  「锁定」可防止系统清理该缓存文件（不锁定系统只保留 6 个，最多可锁定 12 个）。
+- 备份页可恢复原始缓存；「设置」页提供沙盒 Token（blobswap）输入、CBitmap 通道顺序和清除缓存。
+- 集成源码位于 `App/Wallpaper/`；许可与来源见 `THIRD_PARTY_NOTICES.txt`。
