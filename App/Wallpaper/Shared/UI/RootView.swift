@@ -16,7 +16,7 @@ struct RootView: View {
             NavigationStack { SettingsView() }
                 .tabItem { Label(L("ROOT_SETTINGS"), systemImage: "gearshape.fill") }
         }
-        .tint(Color(red: 0.05, green: 0.42, blue: 0.86))
+        .tint(Color(uiColor: QianMuTheme.accent))
         .sheet(isPresented: $showGuide) {
             GuideView()
                 .environmentObject(settings)
