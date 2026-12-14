@@ -26796,6 +26796,70 @@
           }
         }
       }
+    },
+    "千慕 · 粤型社" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "千慕 · 粤型社"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "QianMu · 粤型社"
+          }
+        }
+      }
+    },
+    "粤型社 · 千慕" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "粤型社 · 千慕"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "粤型社 · QianMu"
+          }
+        }
+      }
+    },
+    "在 iPhone 上把 CarPlay 投到车机。软件免费，更新都在公众号「粤型社」。" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 iPhone 上把 CarPlay 投到车机。软件免费，更新都在公众号「粤型社」。"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Project CarPlay onto your head unit from the iPhone. Free software; updates are posted on 粤型社."
+          }
+        }
+      }
+    },
+    "基于 CarWithin（AGPL-3.0）二次开发 · Copyright © 2026 xmz28" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "基于 CarWithin（AGPL-3.0）二次开发 · Copyright © 2026 xmz28"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Built on CarWithin (AGPL-3.0) · Copyright © 2026 xmz28"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

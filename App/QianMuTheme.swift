@@ -94,6 +94,69 @@ enum QianMuTheme {
             backdrop.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
     }
+
+    /// 品牌图标块：圆角方块 + 蓝渐变 + 白色车形，页头左侧的「标识」
+    static func brandTile(size: CGFloat = 54) -> UIView {
+        let tile = QianMuBrandTile(size: size)
+        return tile
+    }
+
+    /// 给 UITableViewController 铺深蓝底（不能直接往 tableView 里插子视图）
+    static func installTableBackdrop(in tableView: UITableView) {
+        tableView.backgroundColor = background
+        tableView.separatorColor = separator
+        let backdrop = QianMuBackdropView()
+        backdrop.frame = tableView.bounds
+        backdrop.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        tableView.backgroundView = backdrop
+    }
+}
+
+/// 页头品牌标识
+final class QianMuBrandTile: UIView {
+    private let gradient = CAGradientLayer()
+    private let glyph = UIImageView()
+
+    init(size: CGFloat) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: size).isActive = true
+        heightAnchor.constraint(equalToConstant: size).isActive = true
+        layer.cornerRadius = size * 0.29
+        layer.cornerCurve = .continuous
+        layer.masksToBounds = true
+
+        gradient.colors = [UIColor(qianmu: 0x3E8BFF).cgColor, UIColor(qianmu: 0x1647A8).cgColor]
+        gradient.startPoint = CGPoint(x: 0.1, y: 0)
+        gradient.endPoint = CGPoint(x: 0.9, y: 1)
+        layer.addSublayer(gradient)
+
+        glyph.image = UIImage(systemName: "car.side.fill",
+                              withConfiguration: UIImage.SymbolConfiguration(pointSize: size * 0.46, weight: .semibold))
+        glyph.tintColor = .white
+        glyph.contentMode = .scaleAspectFit
+        glyph.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(glyph)
+        NSLayoutConstraint.activate([
+            glyph.centerXAnchor.constraint(equalTo: centerXAnchor),
+            glyph.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+
+        layer.shadowColor = UIColor(qianmu: 0x2E7BFF).cgColor
+        layer.shadowOpacity = 0.45
+        layer.shadowRadius = 14
+        layer.shadowOffset = CGSize(width: 0, height: 6)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradient.frame = bounds
+        CATransaction.commit()
+    }
 }
 
 /// 深蓝渐变底 + 左上光晕，随尺寸自动跟随

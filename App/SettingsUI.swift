@@ -246,6 +246,9 @@ final class SettingsPageController: UITableViewController {
         super.viewDidLoad()
         tableView.keyboardDismissMode = .interactive
         navigationItem.largeTitleDisplayMode = .never
+        // 千慕：设置页同样是深蓝底，卡片蓝调
+        view.backgroundColor = QianMuTheme.background
+        QianMuTheme.installTableBackdrop(in: tableView)
         NotificationCenter.default.addObserver(self, selector: #selector(statusChanged(_:)), name: StatusLabel.didChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(editingEnded(_:)), name: UITextField.textDidEndEditingNotification, object: nil)
     }

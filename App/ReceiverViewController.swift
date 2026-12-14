@@ -859,12 +859,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         connectionHelp.font = .preferredFont(forTextStyle: .body)
         connectionHelp.textColor = .secondaryLabel; connectionHelp.numberOfLines = 0
         receiverPicker.configuration = .bordered(); receiverPicker.showsMenuAsPrimaryAction = true
-        let heroIcon = UIImageView(image: UIImage(systemName: "car.side.fill"))
-        heroIcon.tintColor = QianMuTheme.accent
-        heroIcon.contentMode = .scaleAspectFit
-        heroIcon.widthAnchor.constraint(equalToConstant: 48).isActive = true
-        heroIcon.heightAnchor.constraint(equalToConstant: 48).isActive = true
-        let titleStack = UIStackView(arrangedSubviews: [heroIcon, heading])
+        let heroIcon = QianMuTheme.brandTile(size: 54)
+        let tagline = UILabel()
+        tagline.text = CWL("粤型社 · 千慕")
+        tagline.font = .systemFont(ofSize: 13, weight: .medium)
+        tagline.textColor = QianMuTheme.accentSoft
+        tagline.numberOfLines = 0
+        let titleBlock = UIStackView(arrangedSubviews: [heading, tagline])
+        titleBlock.axis = .vertical; titleBlock.alignment = .leading; titleBlock.spacing = 4
+        let titleStack = UIStackView(arrangedSubviews: [heroIcon, titleBlock])
         titleStack.axis = .horizontal; titleStack.alignment = .center; titleStack.spacing = 14
         let statusIcon = UIImageView(image: UIImage(systemName: "circle.fill"))
         statusIcon.tintColor = QianMuTheme.accent
@@ -5418,7 +5421,7 @@ extension ReceiverViewController {
         page(CWL("关于")) { [unowned self] in
             [
                 SettingsSection([.view(self.aboutIdentityCard())]),
-                SettingsSection(footer: "Copyright © 2026 xmz28", self.aboutLinks())
+                SettingsSection(footer: CWL("基于 CarWithin（AGPL-3.0）二次开发 · Copyright © 2026 xmz28"), self.aboutLinks())
             ]
         }
     }
@@ -5440,27 +5443,34 @@ extension ReceiverViewController {
         ])
         let name = UILabel()
         name.text = "QianMu"
-        name.font = .preferredFont(forTextStyle: .title2)
+        name.font = .systemFont(ofSize: 24, weight: .bold)
+        name.textColor = QianMuTheme.textPrimary
         name.adjustsFontForContentSizeCategory = true
         name.accessibilityTraits.insert(.header)
+        let tagline = UILabel()
+        tagline.text = CWL("千慕 · 粤型社")
+        tagline.font = .systemFont(ofSize: 13, weight: .medium)
+        tagline.textColor = QianMuTheme.accentSoft
+        tagline.adjustsFontForContentSizeCategory = true
         let version = UILabel()
         version.text = CWL("版本 {1}（{2}）", [String(describing: info["CFBundleShortVersionString"] as? String ?? "-"), String(describing: info["CFBundleVersion"] as? String ?? "-")])
         version.font = .preferredFont(forTextStyle: .subheadline)
         version.textColor = .secondaryLabel
         version.adjustsFontForContentSizeCategory = true
         let introduction = UILabel()
-        introduction.text = CWL("在 iPhone 上启动 CarPlay，通过浏览器或兼容的 CarLife 车机查看和操控。")
+        introduction.text = CWL("在 iPhone 上把 CarPlay 投到车机。软件免费，更新都在公众号「粤型社」。")
         introduction.font = .preferredFont(forTextStyle: .subheadline)
-        introduction.textColor = .secondaryLabel
+        introduction.textColor = QianMuTheme.textSecondary
         introduction.adjustsFontForContentSizeCategory = true
         introduction.textAlignment = .center
         introduction.numberOfLines = 0
 
-        let card = UIStackView(arrangedSubviews: [icon, name, version, introduction])
+        let card = UIStackView(arrangedSubviews: [icon, name, tagline, version, introduction])
         card.axis = .vertical
         card.alignment = .center
         card.spacing = 4
         card.setCustomSpacing(12, after: icon)
+        card.setCustomSpacing(10, after: tagline)
         card.setCustomSpacing(12, after: version)
         card.isLayoutMarginsRelativeArrangement = true
         card.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 16, leading: 8, bottom: 16, trailing: 8)
