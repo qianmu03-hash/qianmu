@@ -4,13 +4,11 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 45
     environment:
+      groups:
+        - qianmu          # 变量组：MFI_CERT_P7B_B64 / MFI_LEAF_CER_B64 / MFI_KEY_X963_B64
       vars:
         # 与原包一致，覆盖安装不丢车辆记录与 Wi-Fi 预设
         TDS_BUNDLE_IDENTIFIER: com.Jan.Crelay
-        # 在 Codemagic 的 Environment variables 里建一组 qianmu 变量，放这三项（base64）
-        MFI_CERT_P7B_B64: $MFI_CERT_P7B_B64
-        MFI_LEAF_CER_B64: $MFI_LEAF_CER_B64
-        MFI_KEY_X963_B64: $MFI_KEY_X963_B64
     scripts:
       - name: 显示工具链
         script: |
