@@ -165,7 +165,7 @@ final class QianMuLiveConsole: UIView {
         let value = text.isEmpty ? "等待启动" : text
         statusLabel.text = value
         dot.backgroundColor = running ? QianMuTheme.accentSoft : resolvedDotColor(for: value)
-        if running || value.contains("就绪") || value.contains("已连接") { clearHint() }
+        if running { clearHint() }
     }
 
     /// 收一条实时日志：只留最新一条，命中关键词就浮出建议
@@ -175,9 +175,31 @@ final class QianMuLiveConsole: UIView {
             return
         }
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !Self.isNoise(trimmed) else { return }
         logLabel.text = trimmed
         if let matched = Self.diagnose(trimmed) { show(matched) }
+    }
+
+    /// 当前网络是否连着 Wi-Fi；没连时直接在框里提醒，不等用户去点诊断
+    func reportWiFi(connected: Bool) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.reportWiFi(connected: connected) }
+            return
+        }
+        if connected {
+            if hint?.key == "wifi-off" { clearHint() }
+        } else {
+            show(Hint(key: "wifi-off",
+                title: "手机还没连车机 Wi‑Fi",
+                advice: "现在走的是蜂窝流量。请到系统 Wi‑Fi 里连接车机／盒子热点，连上再启动。"))
+        }
+    }
+
+    /// HTTP 请求、空字节回执这类日志对用户没有意义，不占实时框的位置
+    private static func isNoise(_ line: String) -> Bool {
+        let lower = line.lowercased()
+        let markers = ["post /", "get /", "put /", "http/1", "http/2", "[0 字节]", "content-length"]
+        return markers.contains { lower.contains($0) }
     }
 
     // MARK: - 内部
@@ -256,11 +278,15 @@ final class QianMuLiveConsole: UIView {
             key: "carlink",
             title: "CarLink 中继未就绪",
             advice: "确认车机已运行 CarLink 中继，再重新开始投屏；中途断开需重启中继。")),
-        Rule(all: ["h.265"], hint: Hint(
+        Rule(all: ["h.265", "不支持"], hint: Hint(
             key: "codec",
             title: "车机不支持 H.265",
             advice: "在设置里把编码改成 H.264，再用 720P / 30 FPS 重启投屏。")),
-        Rule(all: ["hevc"], hint: Hint(
+        Rule(all: ["h.265", "忽略"], hint: Hint(
+            key: "codec",
+            title: "车机不支持 H.265",
+            advice: "在设置里把编码改成 H.264，再用 720P / 30 FPS 重启投屏。")),
+        Rule(all: ["hevc", "不支持"], hint: Hint(
             key: "codec",
             title: "车机不支持 H.265",
             advice: "在设置里把编码改成 H.264，再用 720P / 30 FPS 重启投屏。")),

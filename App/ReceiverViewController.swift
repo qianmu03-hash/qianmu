@@ -1853,6 +1853,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 只检查能在本机确定的事，不做猜测；结果用人话列出，并给可直接执行的下一步
     private func runSmartDiagnosis() {
         var problems: [String] = []
+        if !isOnCarWiFi {
+            problems.append("· 手机现在没连车机 Wi-Fi（在用蜂窝流量），车机收不到画面")
+        }
         if identity == nil {
             problems.append("· 还没导入 MFi 身份，无法连接车机")
         }
@@ -2797,6 +2800,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     private func refreshNetworkAddresses() {
         refreshBrowserAddressLabels()
+        liveConsole.reportWiFi(connected: isOnCarWiFi)
+    }
+
+    /// 手机当前是否连着 Wi-Fi（CarLife / CarLink 必须有它，否则车机收不到画面）
+    private var isOnCarWiFi: Bool {
+        let path = wifiPathMonitor.currentPath
+        return path.status == .satisfied && path.usesInterfaceType(.wifi)
     }
 
     private func waitForLocalNetwork(waitingForVehicle: Bool) {
