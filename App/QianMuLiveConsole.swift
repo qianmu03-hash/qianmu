@@ -21,12 +21,17 @@ final class QianMuLiveConsole: UIView {
     private let hintTitle = UILabel()
     private let hintAdvice = UILabel()
     private let hintButton = UIButton(type: .system)
+    private let fixButton = UIButton(type: .system)
     private var hint: Hint?
 
     /// 打开完整日志
     var onOpenLog: (() -> Void)?
     /// 点「去解决」
     var onSelectHint: ((Hint) -> Void)?
+    /// 一键诊断
+    var onDiagnose: (() -> Void)?
+    /// 立即修复当前问题
+    var onAutoFix: ((Hint) -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -97,7 +102,40 @@ final class QianMuLiveConsole: UIView {
         hintBox.addArrangedSubview(hintButton)
         hintBox.isHidden = true
 
-        let stack = UIStackView(arrangedSubviews: [headerRow, statusLabel, logLabel, hintBox])
+        let diagnoseButton = UIButton(type: .system)
+        var diagnoseConfig = UIButton.Configuration.filled()
+        diagnoseConfig.title = "一键诊断"
+        diagnoseConfig.image = UIImage(systemName: "stethoscope")
+        diagnoseConfig.imagePadding = 6
+        diagnoseConfig.baseBackgroundColor = QianMuTheme.accent
+        diagnoseConfig.baseForegroundColor = .white
+        diagnoseConfig.cornerStyle = .large
+        diagnoseConfig.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
+        diagnoseConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var outgoing = incoming
+            outgoing.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+            return outgoing
+        }
+        diagnoseButton.configuration = diagnoseConfig
+        diagnoseButton.addTarget(self, action: #selector(diagnoseTapped), for: .touchUpInside)
+
+        var fixConfig = UIButton.Configuration.tinted()
+        fixConfig.title = "立即修复"
+        fixConfig.image = UIImage(systemName: "wrench.and.screwdriver.fill")
+        fixConfig.imagePadding = 6
+        fixConfig.baseForegroundColor = UIColor(red: 1.0, green: 0.78, blue: 0.45, alpha: 1)
+        fixConfig.cornerStyle = .large
+        fixConfig.contentInsets = diagnoseConfig.contentInsets
+        fixButton.configuration = fixConfig
+        fixButton.addTarget(self, action: #selector(fixTapped), for: .touchUpInside)
+        fixButton.isHidden = true
+
+        let actionRow = UIStackView(arrangedSubviews: [diagnoseButton, fixButton])
+        actionRow.axis = .horizontal
+        actionRow.distribution = .fillEqually
+        actionRow.spacing = 10
+
+        let stack = UIStackView(arrangedSubviews: [headerRow, statusLabel, logLabel, hintBox, actionRow])
         stack.axis = .vertical
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -160,14 +198,18 @@ final class QianMuLiveConsole: UIView {
         hintTitle.text = matched.title
         hintAdvice.text = matched.advice
         hintBox.isHidden = false
+        fixButton.isHidden = false
     }
 
     private func clearHint() {
         hint = nil
         hintBox.isHidden = true
+        fixButton.isHidden = true
     }
 
     @objc private func openLog() { onOpenLog?() }
+    @objc private func diagnoseTapped() { onDiagnose?() }
+    @objc private func fixTapped() { if let hint { onAutoFix?(hint) } }
 
     @objc private func selectHint() {
         guard let hint else { return }

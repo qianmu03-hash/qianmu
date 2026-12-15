@@ -907,6 +907,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self.navigationController?.pushViewController(DebugLogViewerController(), animated: true)
         }
         liveConsole.onSelectHint = { [weak self] hint in self?.presentLiveHint(hint) }
+        liveConsole.onDiagnose = { [weak self] in self?.runSmartDiagnosis() }
+        liveConsole.onAutoFix = { [weak self] hint in self?.autoFix(hint) }
         configureSettingsControls()
         if #available(iOS 17.0, *) {
             registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _: UITraitCollection) in self.applyAppearance() }
@@ -1831,6 +1833,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 实时框里的「去解决」：给出可执行步骤，并能一键翻完整日志
     private func presentLiveHint(_ hint: QianMuLiveConsole.Hint) {
         let alert = UIAlertController(title: hint.title, message: hint.advice, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "立即修复", style: .default) { [weak self] _ in
+            self?.autoFix(hint)
+        })
         alert.addAction(UIAlertAction(title: "看完整日志", style: .default) { [weak self] _ in
             guard let self else { return }
             self.navigationController?.pushViewController(DebugLogViewerController(), animated: true)
@@ -1841,6 +1846,103 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         })
         alert.addAction(UIAlertAction(title: "好", style: .cancel))
         present(alert, animated: true)
+    }
+
+    // MARK: - 小白助手：一键诊断 / 自动修复 / 型格推荐预设
+
+    /// 只检查能在本机确定的事，不做猜测；结果用人话列出，并给可直接执行的下一步
+    private func runSmartDiagnosis() {
+        var problems: [String] = []
+        if identity == nil {
+            problems.append("· 还没导入 MFi 身份，无法连接车机")
+        }
+        if WiFiPresetStore.selected() == nil && (ssidField.text ?? "").isEmpty {
+            problems.append("· 还没选择车机 Wi-Fi 预设")
+        }
+        if outputMode == .browser && codecControl.selectedSegmentIndex == 2 {
+            problems.append("· 当前是 H.265，部分车机解不了，建议改 H.264")
+        }
+        if resolutionControl.selectedSegmentIndex > 1 {
+            problems.append("· 分辨率偏高，车机可能卡顿，建议 720P")
+        }
+        if let lastError = lines.reversed().first(where: { $0.contains("失败") || $0.lowercased().contains("error") }) {
+            problems.append("· 最近一次异常：\(lastError)")
+        }
+
+        if problems.isEmpty {
+            let alert = UIAlertController(title: "检查完成，一切正常",
+                message: running ? "正在投屏，保持屏幕常亮即可。" : "可以直接点大球启动；连不上再回来点一键诊断。",
+                preferredStyle: .alert)
+            if !running {
+                alert.addAction(UIAlertAction(title: "现在启动", style: .default) { [weak self] _ in
+                    self?.toggleReceiver()
+                })
+            }
+            alert.addAction(UIAlertAction(title: "好", style: .cancel))
+            present(alert, animated: true)
+            return
+        }
+
+        let alert = UIAlertController(title: "发现 \(problems.count) 个要注意的地方",
+            message: problems.joined(separator: "\n"), preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "按型格推荐设置并修复", style: .default) { [weak self] _ in
+            self?.applyIntegraRecommended(restartIfNeeded: true)
+        })
+        if identity == nil {
+            alert.addAction(UIAlertAction(title: "去导入身份", style: .default) { [weak self] _ in
+                self?.toggleSettings()
+            })
+        }
+        alert.addAction(UIAlertAction(title: "看日志", style: .default) { [weak self] _ in
+            guard let self else { return }
+            self.navigationController?.pushViewController(DebugLogViewerController(), animated: true)
+        })
+        alert.addAction(UIAlertAction(title: "好", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    /// 型格推荐：720P / 30FPS / H.264。只改这三项，不动车辆绑定与 Wi-Fi 预设
+    private func applyIntegraRecommended(restartIfNeeded: Bool) {
+        resolutionControl.selectedSegmentIndex = ReceiverConfiguration.defaultResolutionIndex
+        frameRateControl.selectedSegmentIndex = 1
+        codecControl.selectedSegmentIndex = 1
+        let defaults = UserDefaults.standard
+        defaults.set(resolutionControl.selectedSegmentIndex, forKey: "displayResolutionIndex")
+        defaults.set(30, forKey: "displayMaxFPS")
+        defaults.set("h264", forKey: "videoCodec")
+        log("已应用型格推荐设置：720P · 30 FPS · H.264")
+        let wasRunning = running || waitingForNetwork
+        if restartIfNeeded && wasRunning {
+            toggleReceiver()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.toggleReceiver()
+            }
+        }
+        let alert = UIAlertController(title: "已设为型格推荐模式",
+            message: wasRunning ? "正在用新参数重新连接，请稍等。" : "现在点大球启动即可。",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "好", style: .default))
+        present(alert, animated: true)
+    }
+
+    private func autoFix(_ hint: QianMuLiveConsole.Hint) {
+        switch hint.key {
+        case "wifi":
+            // 只能跳到系统设置，Wi-Fi 开关与选择热点必须由用户完成
+            if let url = URL(string: "App-Prefs:root=WIFI") {
+                UIApplication.shared.open(url)
+            }
+        case "mfi", "sign":
+            toggleSettings()
+        case "codec", "perf", "browser", "carlife", "carlink":
+            applyIntegraRecommended(restartIfNeeded: true)
+        case "ble":
+            if let url = URL(string: "App-Prefs:root=Bluetooth") {
+                UIApplication.shared.open(url)
+            }
+        default:
+            runSmartDiagnosis()
+        }
     }
 
     /// 首次进入主页时弹一次公众号引导；启动期若有其他弹窗则等待，本进程只尝试一轮
@@ -3311,7 +3413,7 @@ extension ReceiverViewController {
             $0.title == defaults.string(forKey: "displayAspectRatio")
         }.map { $0 + 1 } ?? 0
         sizeModeControl.selectedSegmentIndex = defaults.object(forKey: "displaySizeMode") as? Int ?? 0
-        frameRateControl.selectedSegmentIndex = [0: 0, 30: 1, 60: 2][defaults.object(forKey: "displayMaxFPS") as? Int ?? 60] ?? 2
+        frameRateControl.selectedSegmentIndex = [0: 0, 30: 1, 60: 2][defaults.object(forKey: "displayMaxFPS") as? Int ?? 30] ?? 1
         codecControl.selectedSegmentIndex = ["auto": 0, "h264": 1, "h265": 2][defaults.string(forKey: "videoCodec") ?? "h264"] ?? 1
         let savedWidth = defaults.object(forKey: "widthPhysicalMM") as? Int ?? CarPlayInfo.defaultWidthPhysicalMM
         iconSizeControl.selectedSegmentIndex = ReceiverConfiguration.iconSizes.firstIndex { $0.widthMM == savedWidth } ?? 1
