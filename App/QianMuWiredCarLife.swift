@@ -452,16 +452,6 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     }
 
     let queue = DispatchQueue(label: "com.Jan.Crelay.wiredcarlife.transport")
-    /// 队列标识：onFrame 就在这条队列上回调，回调里再发控制帧时不能 queue.sync（会死锁）。
-    private let queueKey = DispatchSpecificKey<UInt8>()
-    override init() {
-        super.init()
-        queue.setSpecific(key: queueKey, value: 1)
-    }
-    /// 重连退避状态（FUN_1001a0038 的 `dVar29 < 0.6` 节流）。
-    private var lastReconnectSchedule: Date?
-    private var reconnectAttempts = 0
-    private var lastReconnectWork: DispatchWorkItem?
     weak var session: EASession?
     var input: InputStream?
     var output: OutputStream?
@@ -477,6 +467,10 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     private var discoveryRetry: DispatchWorkItem?
     private var discoveryAttempts = 0
     private var shouldRun = false
+    // 重连退避状态挂在传输层（它持有队列与会话）。
+    private var lastReconnectSchedule: Date?
+    private var reconnectAttempts = 0
+    private var lastReconnectWork: DispatchWorkItem?
     var onFrame: ((Data) -> Void)?
     var onState: ((State) -> Void)?
     var onLog: ((String) -> Void)?
@@ -717,24 +711,19 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     ///   - 底层写 FUN_1001be440：单次 write 上限 0x4000，写不动就退出本轮
     ///   - 写失败时若「最后一部分也写不进去」判定为阻塞超时，报
     ///     "有线 CarLife：写入阻塞 {1}s 超时（已写 {2}/{3} 字节，错误={4}，流状态={5}，App={6}）"
-    func send(_ data: Data) {
-        _ = sendWithResult(data)
+    /// 异步发送。**必须异步**：调用方可能在传输队列上（拆帧回调），用 sync 会自锁。
+    func send(_ data: Data, completion: ((Bool) -> Void)? = nil) {
+        queue.async { [weak self] in
+            guard let self else { completion?(false); return }
+            completion?(self.writeOnQueue(data))
+        }
     }
 
-    /// 发送并回传是否完整写出。1.7.7 用它累计 videoWriteFailures、统计发送帧数。
-    @discardableResult
-    func sendWithResult(_ data: Data) -> Bool {
-        // 已经在传输队列上（onFrame 回调里回写控制帧）就直接写，避免同步派发死锁
-        if DispatchQueue.getSpecific(key: queueKey) != nil { return performWrite(data) }
-        return queue.sync { performWrite(data) }
-    }
-
-    private func performWrite(_ data: Data) -> Bool {
-        var ok = false
+    /// 在传输队列上执行真正的写入；返回是否完整写出。
+    private func writeOnQueue(_ data: Data) -> Bool {
         // [确认] 1.7.7 判定为 `streamStatus != 2 && streamStatus != 1` 才失败，
         // 即接受 .open(2) 与 .opening(1)；这里对齐（旧实现误用了 .writing）。
-        guard let out = output,
-              out.streamStatus == .open || out.streamStatus == .opening else {
+        guard let out = output, out.streamStatus == .open || out.streamStatus == .opening else {
             onFailure?("有线 CarLife：输出流不可用")
             return false
         }
@@ -743,20 +732,16 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
         let bytes = [UInt8](data)
         while offset < remaining {
             let chunk = min(WCL.writeChunkSize, remaining - offset)
-            // 必须按已写偏移推进指针，否则阻塞后恢复会把同一段重写一遍
-            let n: Int = bytes.withUnsafeBufferPointer { buf in
-                guard let base = buf.baseAddress else { return -1 }
-                return out.write(base.advanced(by: offset), maxLength: chunk)
-            }
+            let n = out.write(bytes, maxLength: chunk)
             if n <= 0 { break }
             offset += n
             remaining -= n
         }
         if offset < data.count {
             onFailure?("有线 CarLife：写入阻塞 \(WCL.writeTimeoutSeconds)s 超时（已写 \(offset)/\(data.count) 字节，流状态=\(out.streamStatus.rawValue)）")
+            return false
         }
-        ok = offset >= data.count
-        return ok
+        return true
     }
 
     /// 重连退避：0.6 秒内重复通知只记一次（逆向自 FUN_1001a0038 的 `dVar29 < 0.6`）。
@@ -782,6 +767,13 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     /// 关掉当前会话但保持 shouldRun，让配件轮询重新建链。
     func restartSession() {
         queue.async { [weak self] in self?.closeSessionKeepRunning() }
+    }
+
+    func cancelReconnect() {
+        queue.async { [weak self] in
+            self?.lastReconnectWork?.cancel()
+            self?.lastReconnectWork = nil
+        }
     }
 
     /// 回前台后重新建立车机会话（逆向自 FUN_1001af2a4）。
@@ -1028,6 +1020,8 @@ final class WiredCarLifeOutput {
     private var lyricStart = 0
     private var lyricPauseRemaining = 0
     private var lyricTimer: DispatchSourceTimer?
+    /// 输出侧定时器队列（歌词跑马灯、周期统计），与传输队列分开。
+    private let timerQueue = DispatchQueue(label: "com.Jan.Crelay.wiredcarlife.output")
     private var lyricScrollEnabled = true
     var onLyricWindow: ((String) -> Void)?
 
@@ -1077,9 +1071,6 @@ final class WiredCarLifeOutput {
     //   「有线 CarLife：{1}，重连 {2} 次仍失败，已停止」
     //   「有线 CarLife：后台写入受限，等回到前台再重连」
     //   「有线 CarLife：已回到前台，重新建立车机会话」
-    private var lastReconnectSchedule: Date?
-    private var reconnectAttempts = 0
-    private var lastReconnectWork: DispatchWorkItem?
 
     /// 校准结果；没有就用视频分辨率当分母（1.7.7 的默认行为）。
     private func currentCalibration() -> (originX: Double, originY: Double, spanX: Double, spanY: Double) {
@@ -1378,23 +1369,24 @@ final class WiredCarLifeOutput {
             videoDroppedSinceLastEval += 1
             if isKeyframe { onLog?("有线 CarLife：画面积压，已丢弃帧（保持最新，降低延迟）") }
         }
-        let inner = WCLCodec.encodeMedia(WCLMediaFrame(channel: 0, flag: isKeyframe ? 1 : 0, data: nalu),
-                                         timestamp: 0)
-        let ok = transport.sendWithResult(WCLCodec.encode(inner, type: .media))
-        videoBacklogLock.lock()
-        if ok { videoBacklog += 1 }
-        videoBacklogLock.unlock()
+        let frame = WCLCodec.encode(inner, type: .media)
         framesSent += 1
-        if ok {
-            tuneKeyframeInterval(writesFailed: false)
-        } else {
-            videoWriteFailures += 1
-            tuneKeyframeInterval(writesFailed: true)
-            // 连续写失败：暂停 500ms 排空，并请求关键帧恢复（文案见 1.7.7）。
-            if videoWriteFailures % 3 == 0 {
-                videoPauseUntil = Date().addingTimeInterval(0.5)
-                onLog?("有线 CarLife：连续 \(videoWriteFailures) 帧写入失败，画面可能冻结，正在请求关键帧")
-                delegate?.wiredCarLifeRequiresKeyframe("有线 CarLife 写失败恢复")
+        transport.send(frame) { [weak self] ok in
+            guard let self else { return }
+            self.videoBacklogLock.lock()
+            self.videoBacklog += 1
+            self.videoBacklogLock.unlock()
+            if ok {
+                self.tuneKeyframeInterval(writesFailed: false)
+            } else {
+                self.videoWriteFailures += 1
+                self.tuneKeyframeInterval(writesFailed: true)
+                // 连续写失败：暂停 500ms 排空，并请求关键帧恢复（文案见 1.7.7）。
+                if self.videoWriteFailures % 3 == 0 {
+                    self.videoPauseUntil = Date().addingTimeInterval(0.5)
+                    self.onLog?("有线 CarLife：连续 \(self.videoWriteFailures) 帧写入失败，画面可能冻结，正在请求关键帧")
+                    self.delegate?.wiredCarLifeRequiresKeyframe("有线 CarLife 写失败恢复")
+                }
             }
         }
     }
@@ -1403,21 +1395,23 @@ final class WiredCarLifeOutput {
         guard streaming else { return }
         let inner = WCLCodec.encodeAudio(WCLAudioFrame(channel: 0, flag: 0,
                                                        timestamp: timestamp, data: pcm))
-        let ok = transport.sendWithResult(WCLCodec.encode(inner, type: .audio))
         audioChunksReceived += 1
         lastAudioChunkAt = Date()
-        if ok {
-            audioStarted = true
-            audioBytesSent += UInt64(pcm.count)
-            audioFramesSent += 1
-            if audioStartTime == nil { audioStartTime = Date() }
-            if !audioStreamAnnounced {
-                audioStreamAnnounced = true
-                onLog?("有线 CarLife：音频已开始（\(Int(WCL.audioSampleRate)) Hz / " +
-                       "\(WCL.audioBitsPerChannel) bit / \(WCL.audioChannels == 2 ? "立体声" : "单声道")）")
+        transport.send(WCLCodec.encode(inner, type: .audio)) { [weak self] ok in
+            guard let self else { return }
+            guard ok else {
+                self.onLog?("有线 CarLife：音频发送失败，累计 \(self.audioChunksReceived) 块")
+                return
             }
-        } else {
-            onLog?("有线 CarLife：音频发送失败，累计 \(audioChunksReceived) 块")
+            self.audioStarted = true
+            self.audioBytesSent += UInt64(pcm.count)
+            self.audioFramesSent += 1
+            if self.audioStartTime == nil { self.audioStartTime = Date() }
+            if !self.audioStreamAnnounced {
+                self.audioStreamAnnounced = true
+                self.onLog?("有线 CarLife：音频已开始（\(Int(WCL.audioSampleRate)) Hz / " +
+                            "\(WCL.audioBitsPerChannel) bit / \(WCL.audioChannels == 2 ? "立体声" : "单声道")）")
+            }
         }
     }
 
@@ -1596,9 +1590,6 @@ final class WiredCarLifeVoiceMixer {
 
 extension WiredCarLifeOutput {
 
-    /// 歌词定时器跑在传输队列上（与写流同一条串行队列，避免跨队列抢锁）。
-    private var queue: DispatchQueue { transport.queue }
-
     // ---- 歌词 -----------------------------------------------------------------
 
     /// 曲目更新（逆向自 FUN_1001b5420）。音频未起播时只记下标题，等起播序列一起发。
@@ -1637,7 +1628,7 @@ extension WiredCarLifeOutput {
         lyricWindowCount = (chars.count + perScreen - 1) / perScreen
         lyricLastWindow = String(chars.prefix(perScreen))
 
-        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let timer = DispatchSource.makeTimerSource(queue: timerQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(50), leeway: .milliseconds(10))
         timer.setEventHandler { [weak self] in self?.lyricTick() }
         lyricTimer = timer
@@ -1728,7 +1719,6 @@ extension WiredCarLifeOutput {
     /// 清理所有定时器与重连任务。
     func invalidateTimers() {
         stopLyricMarquee()
-        lastReconnectWork?.cancel()
-        lastReconnectWork = nil
+        transport.cancelReconnect()
     }
 }
