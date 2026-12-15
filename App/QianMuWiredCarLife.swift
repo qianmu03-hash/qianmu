@@ -187,7 +187,25 @@ enum WCLFrameType: UInt8 {
     case media   = 0x02   // 视频媒体
     case audio   = 0x03   // 音频
     case input   = 0x06   // 触控/按键回传
+    case unknown = 0xFF   // 未知类型：跳过该帧但保持缓冲区推进
 }
+
+// MARK: - 外层容器布局（权威）
+//
+// 证据：拆帧器 FUN_1001b8af8 @0x1001b8af8（反汇编 0x1001b8be0-0x1001b8c00）
+//
+//   0x1001b8be0: ldp  w23, w20, [x0, #0x20]   ; w23 = 字0(类型)  w20 = 字1(长度)
+//   0x1001b8be8: rev  w8, w20                 ; 长度 = bswap32(字1) → 大端
+//   0x1001b8bf4: cmp  w8, #0x0800, lsl #12    ; 上限 0x08000000
+//   0x1001b8f00: rev  w24, w23                ; 类型 = bswap32(字0) → 大端
+//   0x1001b8f1c: cmp  w24, #2 / #3 / #5 / #6  ; 与 1/2/3/5/6 比较
+//
+// 组帧侧对照（0x1001a32f0，视频发送）：`orr x2, x21, #0x1000000000000000`
+//   → FUN_1001b7f80 的判别位 = 1 → 走 FUN_1001b8538 → 追加类型字 0x2000000
+//   → 存储为 LE 字节 00 00 00 02 → 线上大端值 2 = media。命令不带该位 → 类型 1 = control。
+//
+// 结论：类型字与长度字都是「大端 u32」，各占 4 字节，头部共 8 字节。
+//      缓冲区首字节恒为 0x00，不能用它当类型判别（这是 v513 之前的 bug）。
 
 // MARK: - 内部帧结构
 //
@@ -331,17 +349,22 @@ enum WCLCodec {
 
     // ---- 拆帧 -----------------------------------------------------------------
 
-    /// 从累积缓冲区尝试取出一帧。返回 (帧, 消费的字节数)；不足则返回 nil。
-    /// [确认] 长度字段为 4 字节大端，紧跟类型字之后；总长 = 8 + 负载长。
+    /// 外层长度上限，与 1.7.7 的 `cmp w8, #0x0800, lsl #12` 一致。
+    static let maxPayloadLength: UInt32 = 0x0800_0000
+
+    /// 从累积缓冲区尝试取出一帧。返回 (类型, 内部帧, 消费的字节数)；不足则返回 nil。
+    ///
+    /// 头部布局：[类型: BE32][长度: BE32][内部帧: N]
+    /// 旧实现用 `buffer.first` 当类型判别（首字节恒为 0x00），会把每一帧都判成未知而丢弃。
     static func decodeContainer(_ buffer: inout Data) -> (type: WCLFrameType, payload: Data, consumed: Int)? {
         guard buffer.count >= 8 else { return nil }
-        guard let rawType = buffer.first, let type = WCLFrameType(rawValue: rawType) else { return nil }
-        guard let len = BE.u32(buffer, 4) else { return nil }
+        guard let len = BE.u32(buffer, 4), len <= maxPayloadLength else { return nil }
         let total = 8 + Int(len)
         guard buffer.count >= total else { return nil }
+        let rawType = UInt8(truncatingIfNeeded: BE.u32(buffer, 0) ?? 0)
         let payload = buffer.subdata(in: 8..<total)
         buffer.removeFirst(total)
-        return (type, payload, total)
+        return (WCLFrameType(rawValue: rawType) ?? .unknown, payload, total)
     }
 
     /// 解析 control 内部帧。[确认] 最小 7 字节、读 +2/+4/+6 的 u16。
@@ -477,6 +500,10 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
         queue.async { [weak self] in
             guard let self else { return }
             self.shouldRun = false
+            self.input?.remove(from: .main, forMode: .common)
+            self.output?.remove(from: .main, forMode: .common)
+            self.input?.delegate = nil
+            self.output?.delegate = nil
             self.input?.close()
             self.output?.close()
             self.input = nil
@@ -556,17 +583,30 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
         session = s
         input = inp
         output = out
+        // [确认] 1.7.7 在 FUN_1001bc750 里的顺序（反编译 24066-24079 行）：
+        //   setDelegate(input) ; setDelegate(output)
+        //   [input  scheduleInRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes]
+        //   [output scheduleInRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes]
+        //   [input  open] ; [output open]
+        //
+        // 必须挂到主 RunLoop：传输队列是普通 GCD 队列，RunLoop.current 不会转，
+        // 用 .current 调度会导致流事件永远不投递（v513 之前的 bug）。
         inp.delegate = self
         out.delegate = self
-        inp.schedule(in: .current, forMode: .default)
-        out.schedule(in: .current, forMode: .default)
+        inp.schedule(in: .main, forMode: .common)
+        out.schedule(in: .main, forMode: .common)
         inp.open()
         out.open()
         state = .opening
-        onLog?("有线 CarLife：EASession 已打开")
+        onLog?("有线 CarLife：EASession 已打开（已挂到主 RunLoop）")
     }
 
     private func closeSessionKeepRunning() {
+        // 先从 RunLoop 摘下来再关，避免关闭过程中还回调。
+        input?.remove(from: .main, forMode: .common)
+        output?.remove(from: .main, forMode: .common)
+        input?.delegate = nil
+        output?.delegate = nil
         input?.close(); output?.close()
         input = nil; output = nil
         session = nil
@@ -621,13 +661,21 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
         }
     }
 
-    /// [确认] 反复调用拆帧器直到取不出完整帧；坏帧前 5 次打日志。
+    /// 反复调用拆帧器直到取不出完整帧。
+    /// 未知类型也要把该帧消费掉，否则缓冲区永远卡在这一帧上（1.7.7 同样直接丢弃）。
     private func drainBuffer() {
         while true {
             let before = readBuffer.count
             guard let (type, payload, consumed) = WCLCodec.decodeContainer(&readBuffer) else { break }
-            _ = consumed
-            if !payload.isEmpty || type == .control {
+            if case .unknown = type {
+                if skippedFrames < WCL.maxSkippedFrameLogs {
+                    skippedFrames += 1
+                    onLog?("有线 CarLife：跳过 1 帧无法解析的数据（累计 \(skippedFrames)，缓冲区剩 \(readBuffer.count) 字节）")
+                }
+            } else {
+                // 原始内部帧先落一份十六进制，便于实车比对字段顺序。
+                onLog?("有线 CarLife：收到 type=\(type.rawValue) len=\(payload.count) " +
+                       payload.prefix(24).map { String(format: "%02x", $0) }.joined())
                 onFrame?(frameContainer(type: type, payload: payload))
             }
             if readBuffer.count == before { break }
@@ -635,7 +683,6 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     }
 
     private func frameContainer(type: WCLFrameType, payload: Data) -> Data {
-        // 交给上层时带上类型信息；这里用 Data 的首字节承载类型。
         var d = Data([type.rawValue])
         d.append(payload)
         return d
@@ -651,7 +698,10 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     func send(_ data: Data) {
         queue.async { [weak self] in
             guard let self else { return }
-            guard let out = self.output, out.streamStatus == .open || out.streamStatus == .writing else {
+            // [确认] 1.7.7 判定为 `streamStatus != 2 && streamStatus != 1` 才失败，
+            // 即接受 .open(2) 与 .opening(1)；这里对齐（旧实现误用了 .writing）。
+            guard let out = self.output,
+                  out.streamStatus == .open || out.streamStatus == .opening else {
                 self.onFailure?("有线 CarLife：输出流不可用")
                 return
             }
@@ -843,12 +893,26 @@ final class WiredCarLifeOutput {
         case .media:   handleMedia(payload)
         case .audio:   handleAudio(payload)
         case .input:   handleInput(payload)
+        case .unknown: break
         }
     }
 
     /// [确认] slot 分支与 FUN_1001a7494 一致。
     private func handleControl(_ p: Data) {
-        guard let f = WCLCodec.decodeControl(p), let cmd = WCLCommand(rawValue: f.command) else { return }
+        guard let f = WCLCodec.decodeControl(p) else {
+            onLog?("有线 CarLife：控制帧长度不足（\(p.count) 字节）")
+            return
+        }
+        guard let cmd = WCLCommand(rawValue: f.command) else {
+            // 三个候选字段全打出来，便于实车确定字段顺序。
+            let c0 = BE.u16(p, 0) ?? 0
+            let c2 = BE.u16(p, 2) ?? 0
+            let c4 = p.count >= 6 ? BE.u16(p, 4) ?? 0 : 0
+            let c6 = p.count >= 8 ? BE.u16(p, 6) ?? 0 : 0
+            onLog?("有线 CarLife：未识别控制帧 len=\(p.count) u16@0=0x\(String(c0, radix:16)) " +
+                   "@2=0x\(String(c2, radix:16)) @4=0x\(String(c4, radix:16)) @6=0x\(String(c6, radix:16))")
+            return
+        }
         switch cmd.slotIndex {
         case WCLCommand.headUnitReady.slotIndex:
             sendHandshakeSequence()
@@ -859,8 +923,17 @@ final class WiredCarLifeOutput {
             onLog?("有线 CarLife：车机功能列表已收到")
             redeclareAudio()
         case WCLCommand.versionNegotiation.slotIndex:
+            // [确认] 1.7.7 对 0x8009 的日志是
+            //   "有线 CarLife：车机握手完成，等待 CarPlay 开始推流后再确认"
+            //   "有线 CarLife 等待 CarPlay 推流"
+            // 即版本协商就是「车机侧就绪、可以推流」的分界；真正的完成动作
+            // （FUN_1001a403c）在第一帧送出去时才做。旧实现只在这里置等待标志，
+            // 却把 streaming 完全挂在 0x8052 上，车机若不发 0x8052 就一帧都出不去。
             waitingForKeyframe = true
+            streaming = true
             redeclareAudio()
+            onLog?("有线 CarLife：车机握手完成，等待 CarPlay 开始推流后再确认")
+            delegate?.wiredCarLifeRequiresKeyframe("有线 CarLife 等待 CarPlay 推流")
         case WCLCommand.audioAck.slotIndex:
             handleAudioAck(f)
         case WCLCommand.headUnitDisplay.slotIndex:
@@ -1005,7 +1078,13 @@ final class WiredCarLifeOutput {
     ///       videoDroppedSinceLastEval / lastKeyframeRequest / adaptiveKeyframeInterval。
     func sendVideoFrame(_ nalu: Data, isKeyframe: Bool) {
         if !streaming { return }
-        if waitingForKeyframe && !isKeyframe { return }
+        if waitingForKeyframe {
+            // [确认] FUN_1001a20fc @0x1001a20fc（反编译 4463-4478 行）：
+            //   等待关键帧期间，非关键帧直接丢弃；一旦收到关键帧就清标志。
+            guard isKeyframe else { return }
+            waitingForKeyframe = false
+            onLog?("有线 CarLife：关键帧已发出，解除等待并开始正常推流")
+        }
         let inner = WCLCodec.encodeMedia(WCLMediaFrame(channel: 0, flag: isKeyframe ? 1 : 0, data: nalu),
                                          timestamp: 0)
         transport.send(WCLCodec.encode(inner, type: .media))
