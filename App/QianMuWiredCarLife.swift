@@ -732,7 +732,11 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
         let bytes = [UInt8](data)
         while offset < remaining {
             let chunk = min(WCL.writeChunkSize, remaining - offset)
-            let n = out.write(bytes, maxLength: chunk)
+            // 按已写偏移推进指针，否则半包阻塞恢复后会把同一段重写
+            let n: Int = bytes.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return -1 }
+                return out.write(base.advanced(by: offset), maxLength: chunk)
+            }
             if n <= 0 { break }
             offset += n
             remaining -= n
