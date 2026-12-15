@@ -16,6 +16,7 @@ import PhotosUI
 import ImageIO
 import UniformTypeIdentifiers
 import Security
+import ExternalAccessory
 
 final class ReceiverViewController: UIViewController, CLLocationManagerDelegate {
     private let receiver = NativeReceiver()
@@ -624,6 +625,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private static let releasesURL = projectURL.appendingPathComponent("releases")
     private static let authorURL = URL(string: "https://v.douyin.com/KDxogXwOjKk/")!
     private var lines: [String] = []
+    private var carLifeAccessoryWatching = false
+    private var carLifeAccessoryObservers: [NSObjectProtocol] = []
     private let logClock: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -785,6 +788,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if !running { modeChanged() }
         runPendingProjectionCommand()
         presentFirstLaunchFollowIfNeeded()
+        startCarLifeAccessoryWatch()
         refreshHeroCaption()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             self?.checkForUpdates(manual: false)
@@ -1870,6 +1874,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if WiFiPresetStore.selected() == nil && (ssidField.text ?? "").isEmpty {
             problems.append("· 还没选择车机 Wi-Fi 预设")
         }
+        if outputMode == .browser {
+            if let name = attachedCarLifeAccessoryName {
+                problems.append("· 车机「\(name)」的 USB 已经插上了，但当前是「浏览器」模式；型格车机没有浏览器，只能用 CarLife，所以车上一直等不到画面")
+            } else {
+                problems.append("· 当前是「浏览器」模式；型格车机只能用 CarLife（USB 有线），浏览器模式是给带浏览器的安卓车机用的")
+            }
+        }
+        if outputMode == .carLife && attachedCarLifeAccessoryName == nil {
+            problems.append("· 选了 CarLife 模式，但没检测到车机 USB；插好数据线（不是只能充电的线）并在车机上打开 CarLife")
+        }
         if outputMode == .browser && codecControl.selectedSegmentIndex == 2 {
             problems.append("· 当前是 H.265，部分车机解不了，建议改 H.264")
         }
@@ -1899,6 +1913,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         alert.addAction(UIAlertAction(title: "按型格推荐设置并修复", style: .default) { [weak self] _ in
             self?.applyIntegraRecommended(restartIfNeeded: true)
         })
+        if outputMode == .browser, let index = HeadUnitOutput.menuOrder.firstIndex(of: HeadUnitOutput.carLife) {
+            alert.addAction(UIAlertAction(title: "切到 CarLife 模式", style: .default) { [weak self] _ in
+                guard let self else { return }
+                self.headUnitOutput.selectedSegmentIndex = index
+                self.headUnitOutputChanged()
+                self.log(CWL("已切到 CarLife 模式（型格车机 USB 有线）"))
+            })
+        }
         if identity == nil {
             alert.addAction(UIAlertAction(title: "去导入身份", style: .default) { [weak self] _ in
                 self?.toggleSettings()
@@ -2541,6 +2563,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     @objc private func toggleReceiver() {
         if running || waitingForNetwork { stop(); return }
         stopVogeTestPattern()
+        // 型格车机只有 CarLife、没有浏览器：插着车机却停在「浏览器」就先切回来，别让用户白等
+        alignOutputModeWithCarLife()
         let startupAt = ProcessInfo.processInfo.systemUptime
         if modeControl.selectedSegmentIndex == 1 {
             log("本机 CarPlay 启动计时：开始")
@@ -3389,6 +3413,40 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     @objc private func copyLog() { UIPasteboard.general.string = lines.joined(separator: "\n") }
+    // MARK: - 型格车机只有 CarLife
+
+    /// 车机 USB 是否插着（认 CarLife 协议），返回车机名。
+    private var attachedCarLifeAccessoryName: String? {
+        EAAccessoryManager.shared().connectedAccessories.first {
+            $0.protocolStrings.contains(WCL.vehicleProtocol)
+        }?.name
+    }
+
+    /// 插着车机却停在「浏览器」时自动切回 CarLife：型格车机没有浏览器，浏览器模式在这台车上永远连不上。
+    @discardableResult
+    private func alignOutputModeWithCarLife() -> Bool {
+        guard outputMode == .browser else { return false }
+        guard let name = attachedCarLifeAccessoryName else { return false }
+        guard running == false else { return false }
+        guard let index = HeadUnitOutput.menuOrder.firstIndex(of: HeadUnitOutput.carLife) else { return false }
+        headUnitOutput.selectedSegmentIndex = index
+        headUnitOutputChanged()
+        log(CWL("检测到车机「{1}」的 USB，已自动从「浏览器」切到「CarLife」", [name]))
+        return true
+    }
+
+    /// 监听车机 USB 插拔，插上就纠模式（不等用户去翻设置）。
+    private func startCarLifeAccessoryWatch() {
+        guard !carLifeAccessoryWatching else { return }
+        carLifeAccessoryWatching = true
+        EAAccessoryManager.shared().registerForLocalNotifications()
+        let center = NotificationCenter.default
+        carLifeAccessoryObservers.append(center.addObserver(forName: .EAAccessoryDidConnect, object: nil, queue: .main) { [weak self] _ in
+            self?.alignOutputModeWithCarLife()
+        })
+        alignOutputModeWithCarLife()
+    }
+
     private func log(_ message: String) {
         log(message, completion: nil)
     }
