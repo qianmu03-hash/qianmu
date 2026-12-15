@@ -1042,8 +1042,6 @@ final class NativeReceiver {
 
 // MARK: - 有线 CarLife（逆向重建）委托
 extension NativeReceiver: WiredCarLifeOutputDelegate {
-    private var wiredDisplaySize: (width: Int, height: Int) { (1280, 720) }
-
     func wiredCarLifeDidUpdateState(_ message: String) {
         onWiredCarLifeState?(message)
     }
@@ -1052,8 +1050,11 @@ extension NativeReceiver: WiredCarLifeOutputDelegate {
         requestKeyFrame(reason: reason)
     }
     func wiredCarLifeDidReceiveTouch(action: Int, x: Int, y: Int) {
-        // 0=按下 1=移动 2=抬起（待实车校准）；虚拟屏像素坐标 → 0-1 归一化
-        let (w, h) = wiredDisplaySize
+        // 0=按下 1=移动 2=抬起（待实车校准）。
+        // 坐标基准优先用车机上报的屏幕尺寸（车机触摸坐标系），没有则退回当前投屏分辨率。
+        let v = wiredCarLife.vehicleDisplaySize
+        let w = v.width > 0 ? v.width : (displaySize?.width ?? 1280)
+        let h = v.height > 0 ? v.height : (displaySize?.height ?? 720)
         let nx = min(max(Double(x) / Double(max(w - 1, 1)), 0), 1)
         let ny = min(max(Double(y) / Double(max(h - 1, 1)), 0), 1)
         switch action {

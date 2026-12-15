@@ -1046,7 +1046,7 @@ final class WiredCarLifeOutput {
             current.append(bytes[i]); i += 1
         }
         flush()
-        for nalu in nalus where nalu.count > 4 { sendVideoFrame(nalu, isKeyframe: keyframe) }
+        for nalu in nalus where !nalu.isEmpty { sendVideoFrame(nalu, isKeyframe: keyframe) }
     }
 }
 
