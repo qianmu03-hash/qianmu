@@ -3,7 +3,7 @@ import Photos
 
 enum DeveloperSupport {
     static let email = "hl8380@qq.com"
-    static let alipay = URL(string: "https://qr.alipay.com/fkx16608y1puemmltuocze0")!
+    static let alipay = URL(string: "https://qr.alipay.com/2m614921mxnyo1mjuqhv84b")!
 
     static func groups(in directory: SupporterDirectory?) -> [(tier: Int, people: [SupporterDirectory.Supporter])] {
         guard let directory else { return [] }

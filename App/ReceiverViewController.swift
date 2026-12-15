@@ -619,7 +619,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var updateSheetAutomatic = false
     private static let projectURL = URL(string: "https://github.com/xmz28/QianMu")!
     private static let releasesURL = projectURL.appendingPathComponent("releases")
-    private static let authorURL = URL(string: "https://v.douyin.com/x64M2NbYj0A/")!
+    private static let authorURL = URL(string: "https://v.douyin.com/KDxogXwOjKk/")!
     private var lines: [String] = []
     private let logClock: DateFormatter = {
         let formatter = DateFormatter()
