@@ -100,22 +100,11 @@ final class NativeReceiver {
     private let wiredCarLife = WiredCarLifeOutput()
     var onWiredCarLifeState: ((String) -> Void)?
 
-    // MARK: 有线 CarLife：校准 / 歌词透传
-    /// 开始四角校准（车机上依次点 左上→右上→左下→右下）。
-    func beginWiredTouchCalibration() { wiredCarLife.beginTouchCalibration() }
+    /// 开始四角触摸校准（设置页入口）。校准期间点击只采点、不下发触摸。
+    func startWiredTouchCalibration() { wiredCarLife.startTouchCalibration() }
     func cancelWiredTouchCalibration() { wiredCarLife.cancelTouchCalibration() }
-    func clearWiredTouchCalibration() { wiredCarLife.clearTouchCalibration() }
-    var wiredTouchCalibrationStage: Int { wiredCarLife.calibrationStage }
-    var wiredTouchCalibrationSummary: String { wiredCarLife.calibrationSummary }
-    func applyWiredLyricsSettings(enabled: Bool, chunkSize: Int) {
-        wiredCarLife.lyricsScrollEnabled = enabled
-        wiredCarLife.lyricsChunkSize = chunkSize
-    }
-    func sendWiredLyrics(_ text: String) { wiredCarLife.startLyricsScroll(text: text) }
-    func refreshWiredNowPlaying() { wiredCarLife.refreshNowPlayingLyrics() }
-    var wiredStatistics: String {
-        "视频帧 \(wiredCarLife.videoSentFrames)，积压丢弃 \(wiredCarLife.videoDroppedByBacklog)"
-    }
+    /// 有线 CarLife 屏幕参数（车机上报，校准与归一化用）。
+    var wiredVehicleDisplaySize: (width: Int, height: Int, fps: Int) { wiredCarLife.vehicleDisplaySize }
     var onCarLinkState: ((String) -> Void)?
     var onCarLinkPairing: ((CarLinkDirect.PairingRequest, UUID) -> Void)?
     var onCarLinkPairingEnded: (() -> Void)?
@@ -397,6 +386,13 @@ final class NativeReceiver {
             if configuration.wiredCarLifeEnabled {
                 // 有线 CarLife 优先：与无线互斥，走 EASession USB 直连。
                 self.wiredCarLife.onLog = { [weak self] in self?.log($0) }
+                self.wiredCarLife.onLyricWindow = { [weak self] window in
+                    self?.log(CWL("有线 CarLife：歌词窗口「{1}」", [window]))
+                }
+                self.wiredCarLife.onTouchCalibrationProgress = { [weak self] count in
+                    self?.log("有线 CarLife：四角校准进度 \(count)/4")
+                    DispatchQueue.main.async { [weak self] in self?.onWiredCarLifeState?("校准 \(count)/4") }
+                }
                 self.wiredCarLife.delegate = self
                 self.wiredCarLife.start(log: { [weak self] in self?.log($0) })
             } else if configuration.carLifeEnabled {
