@@ -1369,6 +1369,8 @@ final class WiredCarLifeOutput {
             videoDroppedSinceLastEval += 1
             if isKeyframe { onLog?("有线 CarLife：画面积压，已丢弃帧（保持最新，降低延迟）") }
         }
+        let inner = WCLCodec.encodeMedia(WCLMediaFrame(channel: 0, flag: isKeyframe ? 1 : 0, data: nalu),
+                                         timestamp: 0)
         let frame = WCLCodec.encode(inner, type: .media)
         framesSent += 1
         transport.send(frame) { [weak self] ok in
