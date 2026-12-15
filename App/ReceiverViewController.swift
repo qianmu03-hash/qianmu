@@ -3464,10 +3464,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         eaProbeQueue.async { _ in EAAccessoryManager.shared() }
         EAAccessoryManager.shared().registerForLocalNotifications()
         let center = NotificationCenter.default
-        carLifeAccessoryObservers.append(center.addObserver(forName: .EAAccessoryDidConnect, object: nil, queue: nil) { [weak self] _ in
+        // 回调在 main 上触发，但真正的 EAAccessoryManager 读取放后台（见 probeCarLifeAccessory）。
+        carLifeAccessoryObservers.append(center.addObserver(forName: .EAAccessoryDidConnect, object: nil, queue: .main) { [weak self] _ in
             self?.probeCarLifeAccessory()
         })
-        carLifeAccessoryObservers.append(center.addObserver(forName: .EAAccessoryDidDisconnect, object: nil, queue: nil) { [weak self] _ in
+        carLifeAccessoryObservers.append(center.addObserver(forName: .EAAccessoryDidDisconnect, object: nil, queue: .main) { [weak self] _ in
             self?.probeCarLifeAccessory()
         })
         probeCarLifeAccessory()
