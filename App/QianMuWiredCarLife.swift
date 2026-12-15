@@ -1025,6 +1025,8 @@ final class WiredCarLifeOutput {
     private var lyricStart = 0
     private var lyricPauseRemaining = 0
     private var lyricTimer: DispatchSourceTimer?
+    /// 上次轮询 Now Playing 的时间（歌词标题来源）
+    private var lastNowPlayingPoll: Date?
     /// 输出侧定时器队列（歌词跑马灯、周期统计），与传输队列分开。
     private let timerQueue = DispatchQueue(label: "com.Jan.Crelay.wiredcarlife.output")
     private var lyricScrollEnabled = true
@@ -1647,10 +1649,6 @@ extension WiredCarLifeOutput {
         lyricTimer?.cancel()
         lyricTimer = nil
     }
-
-    /// 本机正在播的歌曲。千慕没有现成的 Now Playing 数据源，这里从 MPNowPlayingInfoCenter 取，
-    /// 取到就喂给歌词滚动（1.7.7 的标题来源是它自己的 IAP2 Now Playing 解析）。
-    private var lastNowPlayingPoll: Date?
 
     private func pullNowPlayingIfNeeded() {
         let now = Date()
