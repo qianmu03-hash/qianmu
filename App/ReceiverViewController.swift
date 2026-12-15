@@ -351,6 +351,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let startButton = UIButton(type: .system)
     private let heroCaptionLabel = UILabel()
     private var heroCaptionDot: UIView?
+    private let liveConsole = QianMuLiveConsole()
     private let heading = UILabel()
     private let explanation = UILabel()
     private let statusLabel = UILabel()
@@ -784,6 +785,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if !running { modeChanged() }
         runPendingProjectionCommand()
         presentFirstLaunchFollowIfNeeded()
+        refreshHeroCaption()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             self?.checkForUpdates(manual: false)
             self?.checkForVehiclePresetUpdates()
@@ -899,7 +901,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         heroStack.layer.shadowRadius = 18
         heroStack.layer.shadowOffset = CGSize(width: 0, height: 10)
         heading.textColor = QianMuTheme.textPrimary
-        let stack = UIStackView(arrangedSubviews: [heroStack])
+        let stack = UIStackView(arrangedSubviews: [heroStack, liveConsole])
+        liveConsole.onOpenLog = { [weak self] in
+            guard let self else { return }
+            self.navigationController?.pushViewController(DebugLogViewerController(), animated: true)
+        }
+        liveConsole.onSelectHint = { [weak self] hint in self?.presentLiveHint(hint) }
         configureSettingsControls()
         if #available(iOS 17.0, *) {
             registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _: UITraitCollection) in self.applyAppearance() }
@@ -1818,6 +1825,22 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private func refreshHeroCaption() {
         heroCaptionLabel.text = Self.heroCaption(running: running)
         heroCaptionDot?.backgroundColor = running ? QianMuTheme.accentSoft : QianMuFollow.green
+        liveConsole.setStatus(statusLabel.text ?? "", running: running)
+    }
+
+    /// 实时框里的「去解决」：给出可执行步骤，并能一键翻完整日志
+    private func presentLiveHint(_ hint: QianMuLiveConsole.Hint) {
+        let alert = UIAlertController(title: hint.title, message: hint.advice, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "看完整日志", style: .default) { [weak self] _ in
+            guard let self else { return }
+            self.navigationController?.pushViewController(DebugLogViewerController(), animated: true)
+        })
+        alert.addAction(UIAlertAction(title: "复制最近日志", style: .default) { [weak self] _ in
+            guard let self else { return }
+            UIPasteboard.general.string = self.lines.suffix(40).joined(separator: "\n")
+        })
+        alert.addAction(UIAlertAction(title: "好", style: .cancel))
+        present(alert, animated: true)
     }
 
     /// 首次进入主页时弹一次公众号引导；启动期若有其他弹窗则等待，本进程只尝试一轮
@@ -3228,6 +3251,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private func log(_ message: String, completion: (() -> Void)?) {
         let timestamp = logClock.string(from: Date())
         lines.append("\(timestamp)  \(message)"); if lines.count > 200 { lines.removeFirst(lines.count - 200) }
+        liveConsole.append(message)
         if logView.window != nil {
             logView.text = lines.joined(separator: "\n")
             if !logView.text.isEmpty { logView.scrollRangeToVisible(NSRange(location: logView.text.utf16.count - 1, length: 1)) }

@@ -1,0 +1,266 @@
+import UIKit
+
+/// 主页实时框：当前状态 + 最近一条实时日志 + 出错时的解决引导。
+///
+/// 设计上只做「看得懂、点得动」的最小闭环：状态灯反映运行状态，日志只留最新一条，
+/// 命中错误关键词时在下方浮出一条橙色建议，点按钮可以看完整步骤或翻完整日志。
+final class QianMuLiveConsole: UIView {
+
+    struct Hint {
+        let key: String
+        let title: String
+        let advice: String
+    }
+
+    private let dot = UIView()
+    private let statusLabel = UILabel()
+    private let logLabel = UILabel()
+    private let logButton = UIButton(type: .system)
+    private let hintBox = UIStackView()
+    private let hintIcon = UIImageView()
+    private let hintTitle = UILabel()
+    private let hintAdvice = UILabel()
+    private let hintButton = UIButton(type: .system)
+    private var hint: Hint?
+
+    /// 打开完整日志
+    var onOpenLog: (() -> Void)?
+    /// 点「去解决」
+    var onSelectHint: ((Hint) -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        translatesAutoresizingMaskIntoConstraints = false
+        QianMuTheme.styleCard(self, radius: 20)
+
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.backgroundColor = QianMuTheme.accentSoft
+        dot.layer.cornerRadius = 4
+
+        let heading = UILabel()
+        heading.text = "实时状态"
+        heading.font = .systemFont(ofSize: 12, weight: .semibold)
+        heading.textColor = QianMuTheme.textSecondary
+
+        logButton.setTitle("日志 ›", for: .normal)
+        logButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+        logButton.setTitleColor(QianMuTheme.accentSoft, for: .normal)
+        logButton.addTarget(self, action: #selector(openLog), for: .touchUpInside)
+
+        let headerRow = UIStackView(arrangedSubviews: [dot, heading, UIView(), logButton])
+        headerRow.axis = .horizontal
+        headerRow.alignment = .center
+        headerRow.spacing = 8
+
+        statusLabel.text = "等待启动"
+        statusLabel.font = .systemFont(ofSize: 17, weight: .semibold)
+        statusLabel.textColor = QianMuTheme.textPrimary
+        statusLabel.numberOfLines = 2
+
+        logLabel.text = "启动后会在这里显示实时进度"
+        logLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        logLabel.textColor = QianMuTheme.textSecondary
+        logLabel.numberOfLines = 2
+        logLabel.lineBreakMode = .byTruncatingHead
+
+        hintIcon.image = UIImage(systemName: "exclamationmark.triangle.fill")
+        hintIcon.tintColor = UIColor(red: 1.0, green: 0.68, blue: 0.24, alpha: 1)
+        hintIcon.contentMode = .scaleAspectFit
+        hintIcon.translatesAutoresizingMaskIntoConstraints = false
+
+        hintTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+        hintTitle.textColor = UIColor(red: 1.0, green: 0.82, blue: 0.55, alpha: 1)
+
+        hintAdvice.font = .systemFont(ofSize: 11.5)
+        hintAdvice.textColor = QianMuTheme.textSecondary
+        hintAdvice.numberOfLines = 3
+
+        let hintText = UIStackView(arrangedSubviews: [hintTitle, hintAdvice])
+        hintText.axis = .vertical
+        hintText.spacing = 3
+
+        hintButton.setTitle("去解决", for: .normal)
+        hintButton.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        hintButton.setTitleColor(UIColor(red: 1.0, green: 0.78, blue: 0.45, alpha: 1), for: .normal)
+        hintButton.addTarget(self, action: #selector(selectHint), for: .touchUpInside)
+
+        hintBox.axis = .horizontal
+        hintBox.alignment = .center
+        hintBox.spacing = 10
+        hintBox.isLayoutMarginsRelativeArrangement = true
+        hintBox.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
+        hintBox.backgroundColor = UIColor(red: 1.0, green: 0.62, blue: 0.2, alpha: 0.13)
+        hintBox.layer.cornerRadius = 12
+        hintBox.layer.cornerCurve = .continuous
+        hintBox.addArrangedSubview(hintIcon)
+        hintBox.addArrangedSubview(hintText)
+        hintBox.addArrangedSubview(hintButton)
+        hintBox.isHidden = true
+
+        let stack = UIStackView(arrangedSubviews: [headerRow, statusLabel, logLabel, hintBox])
+        stack.axis = .vertical
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 14),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            dot.widthAnchor.constraint(equalToConstant: 8),
+            dot.heightAnchor.constraint(equalToConstant: 8),
+            hintIcon.widthAnchor.constraint(equalToConstant: 18),
+            hintIcon.heightAnchor.constraint(equalToConstant: 18)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    // MARK: - 外部接口
+
+    func setStatus(_ text: String, running: Bool) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.setStatus(text, running: running) }
+            return
+        }
+        let value = text.isEmpty ? "等待启动" : text
+        statusLabel.text = value
+        dot.backgroundColor = running ? QianMuTheme.accentSoft : resolvedDotColor(for: value)
+        if running || value.contains("就绪") || value.contains("已连接") { clearHint() }
+    }
+
+    /// 收一条实时日志：只留最新一条，命中关键词就浮出建议
+    func append(_ message: String) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.append(message) }
+            return
+        }
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        logLabel.text = trimmed
+        if let matched = Self.diagnose(trimmed) { show(matched) }
+    }
+
+    // MARK: - 内部
+
+    private func resolvedDotColor(for status: String) -> UIColor {
+        if status.contains("失败") || status.contains("错误") || status.contains("未连接") {
+            return UIColor(red: 1.0, green: 0.45, blue: 0.4, alpha: 1)
+        }
+        if status.contains("准备") || status.contains("就绪") || status.contains("已连接") {
+            return QianMuFollow.green
+        }
+        return QianMuTheme.accentSoft
+    }
+
+    private func show(_ matched: Hint) {
+        guard hint?.key != matched.key else { return }
+        hint = matched
+        hintTitle.text = matched.title
+        hintAdvice.text = matched.advice
+        hintBox.isHidden = false
+    }
+
+    private func clearHint() {
+        hint = nil
+        hintBox.isHidden = true
+    }
+
+    @objc private func openLog() { onOpenLog?() }
+
+    @objc private func selectHint() {
+        guard let hint else { return }
+        onSelectHint?(hint)
+    }
+
+    // MARK: - 诊断规则
+
+    private struct Rule {
+        let all: [String]
+        let hint: Hint
+    }
+
+    private static let rules: [Rule] = [
+        Rule(all: ["mfi"], hint: Hint(
+            key: "mfi",
+            title: "缺少 MFi 身份",
+            advice: "设置里导入 MFi 身份（p7b / cer / p8），或安装带身份的安装包后再试。")),
+        Rule(all: ["身份", "失败"], hint: Hint(
+            key: "mfi",
+            title: "缺少 MFi 身份",
+            advice: "设置里导入 MFi 身份（p7b / cer / p8），或安装带身份的安装包后再试。")),
+        Rule(all: ["无法加入"], hint: Hint(
+            key: "wifi",
+            title: "Wi-Fi 没连上",
+            advice: "先到系统 Wi-Fi 里连车机／盒子热点，连不上时关掉蜂窝和 VPN，再回来点启动。")),
+        Rule(all: ["wi-fi", "超时"], hint: Hint(
+            key: "wifi",
+            title: "Wi-Fi 连接超时",
+            advice: "确认热点名称与预设一致（如 HIKVISION-F6-GWRU），必要时重新输入密码。")),
+        Rule(all: ["热点"], hint: Hint(
+            key: "wifi",
+            title: "热点信息要核对",
+            advice: "确认车机热点已开、名称密码与预设一致；5GHz 连不上时改用 2.4GHz。")),
+        Rule(all: ["carlife", "失败"], hint: Hint(
+            key: "carlife",
+            title: "CarLife 没响应",
+            advice: "先在车机打开 CarLife，等它进入等待界面，再回到 QianMu 启动。")),
+        Rule(all: ["carlife", "超时"], hint: Hint(
+            key: "carlife",
+            title: "CarLife 连接超时",
+            advice: "检查车机 IP 与端口是否和 QianMu 里填的一致，车机和手机需在同一热点下。")),
+        Rule(all: ["carlink"], hint: Hint(
+            key: "carlink",
+            title: "CarLink 中继未就绪",
+            advice: "确认车机已运行 CarLink 中继，再重新开始投屏；中途断开需重启中继。")),
+        Rule(all: ["h.265"], hint: Hint(
+            key: "codec",
+            title: "车机不支持 H.265",
+            advice: "在设置里把编码改成 H.264，再用 720P / 30 FPS 重启投屏。")),
+        Rule(all: ["hevc"], hint: Hint(
+            key: "codec",
+            title: "车机不支持 H.265",
+            advice: "在设置里把编码改成 H.264，再用 720P / 30 FPS 重启投屏。")),
+        Rule(all: ["浏览器", "不支持"], hint: Hint(
+            key: "browser",
+            title: "车机浏览器解不了这个画面",
+            advice: "改 720P / 30 FPS 再试；仍不行就用 CarLife 或 CarLink 通道。")),
+        Rule(all: ["无法解码"], hint: Hint(
+            key: "browser",
+            title: "车机解不了当前画面",
+            advice: "把分辨率降到 720P、帧率 30 FPS，编码切 H.264 后重启。")),
+        Rule(all: ["签名"], hint: Hint(
+            key: "sign",
+            title: "签名可能过期",
+            advice: "用你的签名工具重新签一次并覆盖安装，免费证书 7 天到期会中断投屏。")),
+        Rule(all: ["配对", "失败"], hint: Hint(
+            key: "ble",
+            title: "蓝牙配对失败",
+            advice: "先在系统蓝牙里忽略旧设备，保持屏幕常亮重新配对一次。")),
+        Rule(all: ["掉帧"], hint: Hint(
+            key: "perf",
+            title: "画面掉帧",
+            advice: "降一档分辨率或切 30 FPS；同时关闭手机省电模式。")),
+        Rule(all: ["卡顿"], hint: Hint(
+            key: "perf",
+            title: "画面卡顿",
+            advice: "降一档分辨率或切 30 FPS；确认手机没有在后台下载大文件。")),
+        Rule(all: ["失败"], hint: Hint(
+            key: "generic",
+            title: "这一步没成功",
+            advice: "点「日志」看详细原因；多数是 Wi-Fi 没连上或车机端 App 没打开。")),
+        Rule(all: ["error"], hint: Hint(
+            key: "generic",
+            title: "这一步没成功",
+            advice: "点「日志」看详细原因；多数是 Wi-Fi 没连上或车机端 App 没打开。"))
+    ]
+
+    private static func diagnose(_ message: String) -> Hint? {
+        let lower = message.lowercased()
+        for rule in rules where rule.all.allSatisfy({ lower.contains($0) }) {
+            return rule.hint
+        }
+        return nil
+    }
+}
