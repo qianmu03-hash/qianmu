@@ -428,7 +428,7 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     private(set) var readBuffer = Data()
     private(set) var skippedFrames = 0
     private var registeredForNotifications = false
-    private(set) var observers: [NSObject] = []
+    private(set) var observers: [NSObjectProtocol] = []
     private var accessory: EAAccessory?
     private var shouldPollForAccessory = false
     private var accessoryPollAttempts = 0
@@ -806,7 +806,7 @@ final class WiredCarLifeOutput {
     private var touchSamples = 0
     private var zeroTouchStreak = 0
 
-    private var onLog: ((String) -> Void)?
+    var onLog: ((String) -> Void)?
 
     func start(log: @escaping (String) -> Void) {
         onLog = log
@@ -857,7 +857,7 @@ final class WiredCarLifeOutput {
             delegate?.wiredCarLifeRequiresKeyframe("有线 CarLife 握手")
         case WCLCommand.headUnitFeatures.slotIndex:
             onLog?("有线 CarLife：车机功能列表已收到")
-            redeclareAudioIfNeeded()
+            redeclareAudio()
         case WCLCommand.versionNegotiation.slotIndex:
             waitingForKeyframe = true
             redeclareAudio()
@@ -1060,7 +1060,7 @@ final class WiredCarLifeOutput {
 final class WiredCarLifeAutoStart {
     var onAccessoryConnected: ((String) -> Void)?
     var onAccessoryDisconnected: (() -> Void)?
-    private var observers: [NSObject] = []
+    private var observers: [NSObjectProtocol] = []
     private(set) var registered = false
 
     func register(autoStartEnabled: Bool) {
@@ -1133,7 +1133,12 @@ final class WiredCarLifeAudioConverter {
         guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: inBuf.frameLength) else { return nil }
         out.frameLength = inBuf.frameLength
         var error: NSError?
-        conv.convert(to: out, error: &error)
+        var served = false
+        conv.convert(to: out, error: &error, withInputFrom: { [inBuf] in
+            if served { return nil }
+            served = true
+            return inBuf
+        })
         if let error { onLog("有线 CarLife：音频转换失败 \(error.localizedDescription)") }
         return out
     }
