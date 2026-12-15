@@ -781,6 +781,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         super.viewDidAppear(animated)
         if !running { modeChanged() }
         runPendingProjectionCommand()
+        presentFirstLaunchFollowIfNeeded()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             self?.checkForUpdates(manual: false)
             self?.checkForVehiclePresetUpdates()
@@ -1732,6 +1733,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         heroStack.addArrangedSubview(orbHolder)
         orb.startBreathing()
 
+        let followBar = QianMuFollowBar()
+        followBar.addAction(UIAction { [weak self] _ in
+            self?.present(QianMuFollowViewController(), animated: true)
+        }, for: .touchUpInside)
+        heroStack.addArrangedSubview(followBar)
+
         startButton.configuration?.background.backgroundColor = .clear
         startButton.configuration?.baseForegroundColor = .white
         startButton.configuration?.image = UIImage(systemName: "car.fill",
@@ -1763,6 +1770,27 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         heroStack.addArrangedSubview(dock)
     }
+
+    private var didAttemptFirstLaunchFollow = false
+
+    /// 首次进入主页时弹一次公众号引导；启动期若有其他弹窗则等待，本进程只尝试一轮
+    private func presentFirstLaunchFollowIfNeeded() {
+        let key = QianMuFollow.firstLaunchKey
+        guard !UserDefaults.standard.bool(forKey: key), !didAttemptFirstLaunchFollow else { return }
+        didAttemptFirstLaunchFollow = true
+        var attempts = 0
+        func tryPresent() {
+            attempts += 1
+            if self.presentedViewController == nil, self.viewIfLoaded?.window != nil {
+                UserDefaults.standard.set(true, forKey: key)
+                self.present(QianMuFollowViewController(), animated: true)
+            } else if attempts < 12 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { tryPresent() }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { tryPresent() }
+    }
+
     private func configureOutputCard(_ card: UIStackView) {
         card.axis = .vertical
         card.spacing = 10
