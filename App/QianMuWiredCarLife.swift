@@ -452,6 +452,16 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     }
 
     let queue = DispatchQueue(label: "com.Jan.Crelay.wiredcarlife.transport")
+    /// 队列标识：onFrame 就在这条队列上回调，回调里再发控制帧时不能 queue.sync（会死锁）。
+    private let queueKey = DispatchSpecificKey<UInt8>()
+    override init() {
+        super.init()
+        queue.setSpecific(key: queueKey, value: 1)
+    }
+    /// 重连退避状态（FUN_1001a0038 的 `dVar29 < 0.6` 节流）。
+    private var lastReconnectSchedule: Date?
+    private var reconnectAttempts = 0
+    private var lastReconnectWork: DispatchWorkItem?
     weak var session: EASession?
     var input: InputStream?
     var output: OutputStream?
@@ -714,31 +724,38 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     /// 发送并回传是否完整写出。1.7.7 用它累计 videoWriteFailures、统计发送帧数。
     @discardableResult
     func sendWithResult(_ data: Data) -> Bool {
+        // 已经在传输队列上（onFrame 回调里回写控制帧）就直接写，避免同步派发死锁
+        if DispatchQueue.getSpecific(key: queueKey) != nil { return performWrite(data) }
+        return queue.sync { performWrite(data) }
+    }
+
+    private func performWrite(_ data: Data) -> Bool {
         var ok = false
-        queue.sync {
-            guard let self else { return }
-            // [确认] 1.7.7 判定为 `streamStatus != 2 && streamStatus != 1` 才失败，
-            // 即接受 .open(2) 与 .opening(1)；这里对齐（旧实现误用了 .writing）。
-            guard let out = self.output,
-                  out.streamStatus == .open || out.streamStatus == .opening else {
-                self.onFailure?("有线 CarLife：输出流不可用")
-                return
-            }
-            var remaining = data.count
-            var offset = 0
-            let bytes = [UInt8](data)
-            while offset < remaining {
-                let chunk = min(WCL.writeChunkSize, remaining - offset)
-                let n = out.write(bytes, maxLength: chunk)
-                if n <= 0 { break }
-                offset += n
-                remaining -= n
-            }
-            if offset < data.count {
-                self.onFailure?("有线 CarLife：写入阻塞 \(WCL.writeTimeoutSeconds)s 超时（已写 \(offset)/\(data.count) 字节，流状态=\(out.streamStatus.rawValue)）")
-            }
-            ok = offset >= data.count
+        // [确认] 1.7.7 判定为 `streamStatus != 2 && streamStatus != 1` 才失败，
+        // 即接受 .open(2) 与 .opening(1)；这里对齐（旧实现误用了 .writing）。
+        guard let out = output,
+              out.streamStatus == .open || out.streamStatus == .opening else {
+            onFailure?("有线 CarLife：输出流不可用")
+            return false
         }
+        var remaining = data.count
+        var offset = 0
+        let bytes = [UInt8](data)
+        while offset < remaining {
+            let chunk = min(WCL.writeChunkSize, remaining - offset)
+            // 必须按已写偏移推进指针，否则阻塞后恢复会把同一段重写一遍
+            let n: Int = bytes.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return -1 }
+                return out.write(base.advanced(by: offset), maxLength: chunk)
+            }
+            if n <= 0 { break }
+            offset += n
+            remaining -= n
+        }
+        if offset < data.count {
+            onFailure?("有线 CarLife：写入阻塞 \(WCL.writeTimeoutSeconds)s 超时（已写 \(offset)/\(data.count) 字节，流状态=\(out.streamStatus.rawValue)）")
+        }
+        ok = offset >= data.count
         return ok
     }
 
@@ -1578,6 +1595,9 @@ final class WiredCarLifeVoiceMixer {
 // MARK: - 歌词滚动 / 统计与容错扩展
 
 extension WiredCarLifeOutput {
+
+    /// 歌词定时器跑在传输队列上（与写流同一条串行队列，避免跨队列抢锁）。
+    private var queue: DispatchQueue { transport.queue }
 
     // ---- 歌词 -----------------------------------------------------------------
 
