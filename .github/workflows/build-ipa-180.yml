@@ -1,0 +1,100 @@
+name: Build unsigned IPA (QianMu 1.8.0 lane)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qianmu-180-lane
+  cancel-in-progress: false
+
+jobs:
+  ipa:
+    name: QianMu iOS build (unsigned)
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      # 保持与原包一致的 Bundle ID，装上去能覆盖老版本、车辆记录与 Wi-Fi 预设不丢
+      TDS_BUNDLE_IDENTIFIER: com.Jan.Crelay
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          python3 --version
+
+      # MFi 配件身份不进仓库：在仓库 Secrets 里放三个 base64 值，构建时解码到 App/BundledIdentity
+      - name: Stage MFi accessory identity
+        env:
+          P7B: ${{ secrets.MFI_CERT_P7B_B64 }}
+          CER: ${{ secrets.MFI_LEAF_CER_B64 }}
+          X963: ${{ secrets.MFI_KEY_X963_B64 }}
+        run: |
+          set -eu
+          mkdir -p App/BundledIdentity
+          if [ -n "${P7B:-}" ] && [ -n "${CER:-}" ] && [ -n "${X963:-}" ]; then
+            echo "$P7B"  | base64 --decode > App/BundledIdentity/certificate.p7b
+            echo "$CER"  | base64 --decode > App/BundledIdentity/leaf.cer
+            echo "$X963" | base64 --decode > App/BundledIdentity/private.x963
+            ls -l App/BundledIdentity
+            echo "MFi identity staged"
+          else
+            echo "::warning::缺少 MFi 身份 Secrets，本次构建不含配件身份，真机 CarPlay 配对会失败，但 App 仍可安装"
+          fi
+
+      - name: Generate Xcode project
+        run: python3 Tools/generate_project.py
+
+      - name: Build (Release, unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project TDSCarKit.xcodeproj \
+            -scheme TDSCarKit \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/source \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            build 2>&1 | tee build.log | tail -n 200
+
+      - name: Package unsigned IPA
+        run: |
+          set -eu
+          APP_DIR="$(find build/source/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+          test -n "$APP_DIR"
+          echo "app: $APP_DIR"
+          mkdir -p Payload
+          cp -R "$APP_DIR" Payload/
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_DIR/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_DIR/Info.plist"
+          zip -qry QianMu-unsigned.ipa Payload
+          shasum -a 256 QianMu-unsigned.ipa | tee sha256.txt
+          du -h QianMu-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: QianMu-unsigned-ipa
+          path: |
+            QianMu-unsigned.ipa
+            sha256.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
