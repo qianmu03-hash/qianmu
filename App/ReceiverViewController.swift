@@ -1295,6 +1295,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let self, self.running, self.outputMode == .carLife else { return }
             self.updateCarLifeStatus(message)
         }
+        receiver.onWiredCarLifeState = { [weak self] message in
+            guard let self, self.running, self.outputMode == .carLife else { return }
+            self.updateCarLifeStatus(message)
+        }
         receiver.onBrowserDisplay = { [weak self] display, viewerID in self?.browserReportedDisplay(display, viewerID: viewerID) }
         receiver.onStaleBrowserSource = { [weak self] in
             guard let self, self.running, self.outputMode == .browser else { return }
@@ -2179,7 +2183,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             config.zxmotoPort = UInt16(zxmotoPortField.text ?? "") ?? 11111
         }
         if outputMode == .carLinkDirect { config.carLinkHeadUnitAddress = carLinkAddress }
-        config.carLifeEnabled = outputMode == .carLife
+        // 千慕：型格车机 CarLife 仅支持有线 USB，CarLife 模式直接走有线栈（EASession）。
+        config.wiredCarLifeEnabled = outputMode == .carLife
+        config.carLifeEnabled = false
         let carLifeAddress = (carLifeAddressField.text ?? "").trimmingCharacters(in: .whitespaces)
         config.carLifeAddress = !config.carLifeEnabled || carLifeAddress.isEmpty ? nil : carLifeAddress
     }

@@ -97,6 +97,8 @@ final class NativeReceiver {
     private lazy var carLinkDirect = CarLinkDirect(queue: queue)
     private lazy var carLink = CarLinkRelay(queue: queue)
     var onCarLifeState: ((String) -> Void)?
+    private let wiredCarLife = WiredCarLifeOutput()
+    var onWiredCarLifeState: ((String) -> Void)?
     var onCarLinkState: ((String) -> Void)?
     var onCarLinkPairing: ((CarLinkDirect.PairingRequest, UUID) -> Void)?
     var onCarLinkPairingEnded: (() -> Void)?
@@ -375,7 +377,13 @@ final class NativeReceiver {
                     onLog: { [weak self] in self?.log($0) },
                     requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: CWL("ZxMoto 解码恢复")) })
             }
-            if configuration.carLifeEnabled {
+            if configuration.wiredCarLifeEnabled {
+                // 有线 CarLife 优先：与无线互斥，走 EASession USB 直连。
+                self.wiredCarLife.onLog = { [weak self] in self?.log($0) }
+                self.wiredCarLife.onState = { [weak self] in self?.onWiredCarLifeState?($0) }
+                self.wiredCarLife.delegate = self
+                self.wiredCarLife.start(log: { [weak self] in self?.log($0) })
+            } else if configuration.carLifeEnabled {
                 self.carLife.onLog = { [weak self] in self?.log($0) }
                 self.carLife.onState = { [weak self] in self?.onCarLifeState?($0) }
                 self.carLife.onTouches = { [weak self] in self?.touches(source: "carlife", $0) }
@@ -681,6 +689,7 @@ final class NativeReceiver {
         lastInstrumentVideoAt = nil
         instrumentVideoStale = false
         videoOutput.stop()
+        wiredCarLife.stop()
         carLife.stop()
         zeeho.stop()
         zeeho62.stop()
@@ -905,7 +914,8 @@ final class NativeReceiver {
                     }
                     if configuration.tailingSevenAddress != nil { self.tailingSeven.append(data, codec: codec) }
                     if configuration.zxmotoAddress != nil { self.zxmoto.append(data, codec: codec, keyframe: keyframe) }
-                    if configuration.carLifeEnabled { self.carLife.append(data, codec: codec) }
+                    if configuration.wiredCarLifeEnabled { self.wiredCarLife.appendVideo(data, keyframe: keyframe) }
+                    else if configuration.carLifeEnabled { self.carLife.append(data, codec: codec) }
                     if configuration.carLinkHeadUnitAddress != nil { self.carLinkDirect.append(data, codec: codec) }
                     if configuration.carLinkRelayAddress != nil { self.carLink.append(data, codec: codec) }
                     guard self.localVideoEnabled else { return }
@@ -1029,4 +1039,35 @@ final class NativeReceiver {
         }
     }
     private func log(_ message: String) { DispatchQueue.main.async { [weak self] in self?.onLog?(message) } }
+}
+
+// MARK: - 有线 CarLife（逆向重建）委托
+extension NativeReceiver: WiredCarLifeOutputDelegate {
+    private var wiredDisplaySize: (width: Int, height: Int) { (1280, 720) }
+
+    func wiredCarLifeDidUpdateState(_ message: String) {
+        onWiredCarLifeState?(message)
+    }
+    func wiredCarLifeDidReceiveFrame(type: WCLFrameType, payload: Data) { /* 车机→手机帧已在内部处理 */ }
+    func wiredCarLifeRequiresKeyframe(_ reason: String) {
+        requestKeyFrame(reason: reason)
+    }
+    func wiredCarLifeDidReceiveTouch(action: Int, x: Int, y: Int) {
+        // 0=按下 1=移动 2=抬起（待实车校准）；虚拟屏像素坐标 → 0-1 归一化
+        let (w, h) = wiredDisplaySize
+        let nx = min(max(Double(x) / Double(max(w - 1, 1)), 0), 1)
+        let ny = min(max(Double(y) / Double(max(h - 1, 1)), 0), 1)
+        switch action {
+        case 0, 1: touches(source: "wired-carlife", [TouchPoint(id: 0, x: nx, y: ny)])
+        default: touches(source: "wired-carlife", [])
+        }
+    }
+    func wiredCarLifeDidReceiveKey(_ key: Int) { /* 实体键映射待实车校准，先记日志 */ }
+    func wiredCarLifeDidReceiveNavigationTurn(_ payload: Data) { /* 导航转向帧待实车校准 */ }
+    func wiredCarLifeDidReceivePCM(_ pcm: Data) { /* 车机→手机音频（语音上行），暂不启用 */ }
+    func wiredCarLifeDidReportVehicleDisplaySize(_ width: Int, _ height: Int, _ fps: Int) { /* 车机屏幕参数待实车校准 */ }
+    func wiredCarLifeDidReportTouchCalibration(originX: Double, originY: Double, spanX: Double, spanY: Double) { /* 触摸校准待实车 */ }
+    func wiredCarLifeDidFail(_ message: String) {
+        onWiredCarLifeState?(message)
+    }
 }
