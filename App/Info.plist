@@ -30,8 +30,10 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>516</string>
+	<string>517</string>
 	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
@@ -89,6 +91,8 @@
 		<string>external-accessory</string>
 		<string>bluetooth-peripheral</string>
 	</array>
+	<key>UIFileSharingEnabled</key>
+	<true/>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>
