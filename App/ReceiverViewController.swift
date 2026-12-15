@@ -2804,9 +2804,31 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     /// 手机当前是否连着 Wi-Fi（CarLife / CarLink 必须有它，否则车机收不到画面）
+    /// 记录仪、CarPlay 盒子的热点通常没有外网，系统会把 path 判成 unsatisfied，
+    /// 所以这里再看一眼 en0 网卡有没有拿到地址，避免把「已连但无外网」当成「没连」。
     private var isOnCarWiFi: Bool {
         let path = wifiPathMonitor.currentPath
-        return path.status == .satisfied && path.usesInterfaceType(.wifi)
+        if path.status == .satisfied && path.usesInterfaceType(.wifi) { return true }
+        return Self.wifiInterfaceHasAddress()
+    }
+
+    private static func wifiInterfaceHasAddress() -> Bool {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return false }
+        defer { freeifaddrs(head) }
+        var cursor = first
+        while true {
+            let flags = Int32(cursor.pointee.ifa_flags)
+            if let address = cursor.pointee.ifa_addr,
+               address.pointee.sa_family == UInt8(AF_INET),
+               flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0,
+               String(cString: cursor.pointee.ifa_name) == "en0" {
+                return true
+            }
+            guard let next = cursor.pointee.ifa_next else { break }
+            cursor = next
+        }
+        return false
     }
 
     private func waitForLocalNetwork(waitingForVehicle: Bool) {
