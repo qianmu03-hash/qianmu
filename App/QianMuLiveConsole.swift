@@ -266,6 +266,10 @@ final class QianMuLiveConsole: UIView {
             key: "wifi",
             title: "热点信息要核对",
             advice: "确认车机热点已开、名称密码与预设一致；5GHz 连不上时改用 2.4GHz。")),
+        Rule(all: ["车机没有连过来"], hint: Hint(
+            key: "carlife-wire",
+            title: "车机没连过来",
+            advice: "确认车机 CarLife 打开了无线连接、手机和车机在同一 Wi-Fi。原厂只有有线 CarLife 的车机不会主动连，需要 CarLife 转 CarPlay 的无线盒子。")),
         Rule(all: ["carlife", "失败"], hint: Hint(
             key: "carlife",
             title: "CarLife 没响应",

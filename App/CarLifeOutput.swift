@@ -60,7 +60,7 @@ final class CarLifeOutput {
                 self.session?.tick()
                 self.checkSession()
                 if ticks == 15, self.session == nil {
-                    self.log("CarLife: no TCP callback after 15 s; UDP 8999 ready replies: \(self.queryReplies). Verify receiver CarLife mode and hotspot connection.")
+                    self.log(CWL("CarLife：15 秒内车机没有连过来。请确认车机端已打开 CarLife 的无线连接，且手机与车机在同一 Wi-Fi；原厂只支持有线 CarLife 的车机不会主动连，需要无线 CarLife 盒子。"))
                 }
                 // Announce every 2 s until a head unit has authenticated.
                 if ticks % 2 == 0, self.session?.authenticated != true { self.discover() }
