@@ -158,6 +158,19 @@ final class QianMuDockButton: UIButton {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// 当前通道高亮：让用户一眼看出画面正从哪条通道送出去
+    func setActive(_ active: Bool) {
+        guard var config = configuration else { return }
+        config.background.strokeColor = active
+            ? QianMuTheme.accentSoft
+            : UIColor(red: 0.118, green: 0.271, blue: 0.439, alpha: 0.9)
+        config.background.strokeWidth = active ? 1.6 : 1
+        config.background.backgroundColor = active
+            ? UIColor(red: 0.09, green: 0.22, blue: 0.38, alpha: 0.95)
+            : UIColor(red: 0.055, green: 0.13, blue: 0.22, alpha: 0.82)
+        configuration = config
+    }
 }
 
 /// 底部抽屉：把原来铺在主页上的卡片收进来

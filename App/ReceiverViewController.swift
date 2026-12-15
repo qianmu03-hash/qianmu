@@ -1793,6 +1793,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             rootStack.removeArrangedSubview(entry.card)
             entry.card.removeFromSuperview()
             let button = QianMuDockButton(symbol: entry.symbol, title: entry.title)
+            let active = (entry.title == CWL("CarLife") && outputMode == .carLife)
+                || (entry.title == "CarLink" && outputMode == .carLinkDirect)
+                || (entry.title == CWL("浏览器") && outputMode == .browser)
+            button.setActive(active)
             let card = entry.card
             let title = entry.title
             button.addAction(UIAction { [weak self] _ in
@@ -3483,7 +3487,10 @@ extension ReceiverViewController {
         let previousOutput = defaults.object(forKey: "headUnitOutput") as? Int
         let legacyOutput: HeadUnitOutput = defaults.bool(forKey: "carLifeEnabled") ? .carLife : .browser
         let migratedOutput = previousOutput.map { $0 == 1 ? HeadUnitOutput.carLife : .browser } ?? legacyOutput
-        let restoredOutput = savedOutput.flatMap(HeadUnitOutput.init(rawValue:)) ?? migratedOutput
+        // 全新安装默认走 CarLife：型格车机自带 CarLife，少一步选择
+        let restoredOutput = savedOutput.flatMap(HeadUnitOutput.init(rawValue:))
+            ?? previousOutput.map { $0 == 1 ? HeadUnitOutput.carLife : .browser }
+            ?? .carLife
         // Retired output IDs stay reserved so existing preferences cannot select a different vehicle.
         headUnitOutput.selectedSegmentIndex = HeadUnitOutput.menuOrder.firstIndex(of: restoredOutput) ?? HeadUnitOutput.browser.menuIndex
         if let id = defaults.string(forKey: "importedVehiclePresetID"),
