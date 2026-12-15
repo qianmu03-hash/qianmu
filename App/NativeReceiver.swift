@@ -105,6 +105,8 @@ final class NativeReceiver {
     func cancelWiredTouchCalibration() { wiredCarLife.cancelTouchCalibration() }
     /// 有线 CarLife 屏幕参数（车机上报，校准与归一化用）。
     var wiredVehicleDisplaySize: (width: Int, height: Int, fps: Int) { wiredCarLife.vehicleDisplaySize }
+    /// 有线 CarLife 链路自检摘要（设置页展示，定位卡在哪一步）。
+    func wiredCarLifeReport() -> String { wiredCarLife.wiredDiagnosticText() }
     var onCarLinkState: ((String) -> Void)?
     var onCarLinkPairing: ((CarLinkDirect.PairingRequest, UUID) -> Void)?
     var onCarLinkPairingEnded: (() -> Void)?
