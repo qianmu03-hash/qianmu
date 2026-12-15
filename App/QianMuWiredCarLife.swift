@@ -21,6 +21,43 @@ import AVFAudio
 import UIKit
 import MediaPlayer
 
+// MARK: - EAAccessoryManager 串行闸门
+//
+// EAAccessoryManager 不是线程安全的：多个队列同时调 connectedAccessories /
+// registerForLocalNotifications 会直接挂死（表现就是「一上车就卡死」，因为插线瞬间
+// 主线程、探针队列、传输队列会同时去读配件列表）。
+// 这里把所有访问收拢到唯一一条串行队列上。
+enum WCLAccessoryCenter {
+    static let queue = DispatchQueue(label: "com.Jan.Crelay.ea-accessory")
+
+    /// 绝不能在这条队列上再调本枚举的方法（会自锁）。
+    static func connectedAccessories(_ completion: @escaping ([EAAccessory]) -> Void) {
+        queue.async {
+            let list = EAAccessoryManager.shared().connectedAccessories
+            DispatchQueue.main.async { completion(list) }
+        }
+    }
+
+    static func registerForLocalNotifications(_ completion: (() -> Void)? = nil) {
+        queue.async {
+            EAAccessoryManager.shared().registerForLocalNotifications()
+            if let completion { DispatchQueue.main.async(execute: completion) }
+        }
+    }
+
+    static func unregisterForLocalNotifications(_ completion: (() -> Void)? = nil) {
+        queue.async {
+            EAAccessoryManager.shared().unregisterForLocalNotifications()
+            if let completion { DispatchQueue.main.async(execute: completion) }
+        }
+    }
+
+    /// 预热单例，避免第一次访问发生在 UI 初始化时。
+    static func warmUp() {
+        queue.async { _ = EAAccessoryManager.shared() }
+    }
+}
+
 // MARK: - 协议常量
 
 enum WCL {
@@ -514,7 +551,7 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
             }
             self.observers = [connect, disconnect]
 
-            EAAccessoryManager.shared().registerForLocalNotifications()
+            WCLAccessoryCenter.registerForLocalNotifications()
             self.registeredForNotifications = true
 
             self.pollForAccessory()
@@ -541,7 +578,7 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
             self.shouldPollForAccessory = false
             self.accessoryPollAttempts = 0
             if self.registeredForNotifications {
-                EAAccessoryManager.shared().unregisterForLocalNotifications()
+                WCLAccessoryCenter.unregisterForLocalNotifications()
                 self.registeredForNotifications = false
             }
             for o in self.observers { NotificationCenter.default.removeObserver(o) }
@@ -554,19 +591,33 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
 
     /// [确认] FUN_1001bc750：遍历 connectedAccessories，匹配 protocolStrings 含协议串者；
     /// 找不到时最多轮询 8 次（accessoryPollAttempts < 8）。
+    ///
+    /// 读取配件列表必须走 WCLAccessoryCenter 串行闸门：插线瞬间会有多个观察者同时触发，
+    /// 并发访问 EAAccessoryManager 会直接把 App 挂死。
     private func pollForAccessory() {
         guard shouldRun else { return }
-        let manager = EAAccessoryManager.shared()
-        let match = manager.connectedAccessories.first { acc in
-            acc.protocolStrings.contains(WCL.vehicleProtocol)
+        WCLAccessoryCenter.connectedAccessories { [weak self] list in
+            self?.queue.async { self?.handleAccessoryProbe(list) }
         }
+    }
+
+    private func handleAccessoryProbe(_ list: [EAAccessory]) {
+        guard shouldRun else { return }
+        let match = list.first { acc in acc.protocolStrings.contains(WCL.vehicleProtocol) }
         if let acc = match {
             accessoryPollAttempts = 0
+            discoveryAttempts = 0
             accessory = acc
             openSession(with: acc)
             return
         }
         guard accessoryPollAttempts < WCL.maxAccessoryPollAttempts else {
+            // 连续 8 次没有配件就停，不再无限重试（避免空转把机器拖死）。
+            guard discoveryAttempts < 3 else {
+                onLog?("有线 CarLife：未发现支持 \(WCL.vehicleProtocol) 的 USB 车机，已停止轮询")
+                shouldPollForAccessory = false
+                return
+            }
             onLog?("有线 CarLife：未发现支持 \(WCL.vehicleProtocol) 的 USB 车机")
             scheduleDiscoveryRetry()
             return
