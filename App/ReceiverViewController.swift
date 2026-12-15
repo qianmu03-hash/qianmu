@@ -3421,24 +3421,19 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// EAAccessoryManager 的 connectedAccessories 可能很慢，**不能在主线程调**（会卡 UI）。
     /// 这里只在后台探针队列里读，主线程只用缓存值。
     private var attachedCarLifeNameCache: String?
-    private let eaProbeQueue = DispatchQueue(label: "com.Jan.Crelay.ea.probe")
-    private var eaProbeStarted = false
 
     private var attachedCarLifeAccessoryName: String? { attachedCarLifeNameCache }
 
     /// 后台探针：读一次配件列表并回主线程更新缓存。
+    /// 必须走 WCLAccessoryCenter 串行闸门（EAAccessoryManager 非线程安全，并发会挂死）。
     private func probeCarLifeAccessory() {
-        eaProbeQueue.async { [weak self] in
-            let name = EAAccessoryManager.shared().connectedAccessories.first {
-                $0.protocolStrings.contains(WCL.vehicleProtocol)
-            }?.name
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                guard name != self.attachedCarLifeNameCache else { return }
-                self.attachedCarLifeNameCache = name
-                if let name, self.running == false {
-                    self.log(CWL("检测到车机「{1}」的 USB", [name]))
-                }
+        WCLAccessoryCenter.connectedAccessories { [weak self] list in
+            guard let self else { return }
+            let name = list.first { $0.protocolStrings.contains(WCL.vehicleProtocol) }?.name
+            guard name != self.attachedCarLifeNameCache else { return }
+            self.attachedCarLifeNameCache = name
+            if let name, self.running == false {
+                self.log(CWL("检测到车机「{1}」的 USB", [name]))
             }
         }
     }
@@ -3460,9 +3455,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private func startCarLifeAccessoryWatch() {
         guard !carLifeAccessoryWatching else { return }
         carLifeAccessoryWatching = true
-        // 首次访问 EAAccessoryManager 放后台，避免在 UI 初始化时阻塞主线程。
-        eaProbeQueue.async { _ = EAAccessoryManager.shared() }
-        EAAccessoryManager.shared().registerForLocalNotifications()
+        // 首次访问 EAAccessoryManager 放后台串行闸门，避免在 UI 初始化时阻塞主线程。
+        WCLAccessoryCenter.warmUp()
+        WCLAccessoryCenter.registerForLocalNotifications()
         let center = NotificationCenter.default
         // 回调在 main 上触发，但真正的 EAAccessoryManager 读取放后台（见 probeCarLifeAccessory）。
         carLifeAccessoryObservers.append(center.addObserver(forName: .EAAccessoryDidConnect, object: nil, queue: .main) { [weak self] _ in
