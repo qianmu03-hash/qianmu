@@ -57,7 +57,15 @@ resource_builds.append(add('build:'+receiver_path, f'isa = PBXBuildFile; fileRef
 # Shared supporter snapshot and offline payment codes.
 for path in sorted(root.glob('App/Support/*')):
     relative = str(path.relative_to(root))
-    filetype = 'text.json' if path.suffix == '.json' else 'image.png'
+    suffix = path.suffix.lower()
+    if suffix == '.json':
+        filetype = 'text.json'
+    elif suffix in ('.jpg', '.jpeg'):
+        filetype = 'image.jpeg'
+    elif suffix == '.heic':
+        filetype = 'image.heic'
+    else:
+        filetype = 'image.png'
     ref = add('ref:'+relative, f'isa = PBXFileReference; lastKnownFileType = {filetype}; path = {q(relative)}; sourceTree = "<group>";')
     refs.append(ref)
     resource_builds.append(add('build:'+relative, f'isa = PBXBuildFile; fileRef = {ref};'))
