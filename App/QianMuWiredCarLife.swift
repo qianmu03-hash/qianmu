@@ -384,7 +384,7 @@ enum WCLCodec {
         let rawType = UInt8(truncatingIfNeeded: BE.u32(buffer, 0) ?? 0)
         let payload = buffer.subdata(in: 8..<total)
         buffer.removeFirst(total)
-        return .frame(WCLFrameType(rawValue: rawType) ?? .unknown, payload, total)
+        return .frame(type: WCLFrameType(rawValue: rawType) ?? .unknown, payload: payload, consumed: total)
     }
 
     /// 解析 control 内部帧。[确认] 最小 7 字节、读 +2/+4/+6 的 u16。
