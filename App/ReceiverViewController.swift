@@ -3461,7 +3461,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         guard !carLifeAccessoryWatching else { return }
         carLifeAccessoryWatching = true
         // 首次访问 EAAccessoryManager 放后台，避免在 UI 初始化时阻塞主线程。
-        eaProbeQueue.async { _ in EAAccessoryManager.shared() }
+        eaProbeQueue.async { _ = EAAccessoryManager.shared() }
         EAAccessoryManager.shared().registerForLocalNotifications()
         let center = NotificationCenter.default
         // 回调在 main 上触发，但真正的 EAAccessoryManager 读取放后台（见 probeCarLifeAccessory）。
