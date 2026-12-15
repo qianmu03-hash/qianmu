@@ -1141,6 +1141,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             preferredWidth, stack.widthAnchor.constraint(lessThanOrEqualTo: scroll.frameLayoutGuide.widthAnchor, constant: -48),
             stack.widthAnchor.constraint(lessThanOrEqualToConstant: 720)
         ])
+        installDashboardChrome(heroStack: heroStack, rootStack: stack)
         receiver.onLog = { [weak self] in self?.log($0) }; bluetooth.onLog = { [weak self] in self?.log($0) }
         receiver.onStartupMilestone = { [weak self] in self?.sameDevice.noteStartupMilestone($0) }
         receiver.onControlVerified = { [weak self] in self?.sameDevice.didVerifyControl() }
@@ -1705,6 +1706,62 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         guard let address = browserAddress, let port = secureBrowserPort, port != browserPort else { return nil }
         guard let host = HTTPSConfiguration.host(address: address) else { return nil }
         return "https://\(host):\(port)"
+    }
+    /// 仪表台主页：巨型启动球 + 底部三块快捷入口，原来的长卡片收进抽屉
+    private func installDashboardChrome(heroStack: UIStackView, rootStack: UIStackView) {
+        explanation.isHidden = true
+        connectionHelp.isHidden = true
+
+        let orb = QianMuOrbView()
+        heroStack.removeArrangedSubview(startButton)
+        startButton.removeFromSuperview()
+        startButton.translatesAutoresizingMaskIntoConstraints = false
+        orb.addSubview(startButton)
+        NSLayoutConstraint.activate([
+            orb.widthAnchor.constraint(equalToConstant: 200),
+            orb.heightAnchor.constraint(equalToConstant: 200),
+            startButton.leadingAnchor.constraint(equalTo: orb.leadingAnchor, constant: 18),
+            startButton.trailingAnchor.constraint(equalTo: orb.trailingAnchor, constant: -18),
+            startButton.centerYAnchor.constraint(equalTo: orb.centerYAnchor)
+        ])
+        let orbHolder = UIStackView(arrangedSubviews: [orb])
+        orbHolder.axis = .vertical
+        orbHolder.alignment = .center
+        orbHolder.isLayoutMarginsRelativeArrangement = true
+        orbHolder.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 10, leading: 0, bottom: 10, trailing: 0)
+        heroStack.addArrangedSubview(orbHolder)
+        orb.startBreathing()
+
+        startButton.configuration?.background.backgroundColor = .clear
+        startButton.configuration?.baseForegroundColor = .white
+        startButton.configuration?.image = UIImage(systemName: "car.fill",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 26, weight: .semibold))
+        startButton.configuration?.imagePadding = 10
+        startButton.configuration?.cornerStyle = .capsule
+
+        var entries: [(symbol: String, title: String, card: UIStackView)] = []
+        entries.append(("car.rear.fill", CWL("CarLife"), carLifeCard))
+        entries.append(("link", "CarLink", carLinkCard))
+        entries.append(("globe", CWL("浏览器"), browserCard))
+
+        let dock = UIStackView()
+        dock.axis = .horizontal
+        dock.spacing = 12
+        dock.distribution = .fillEqually
+        for entry in entries {
+            rootStack.removeArrangedSubview(entry.card)
+            entry.card.removeFromSuperview()
+            let button = QianMuDockButton(symbol: entry.symbol, title: entry.title)
+            let card = entry.card
+            let title = entry.title
+            button.addAction(UIAction { [weak self] _ in
+                guard let self = self else { return }
+                let sheet = QianMuDetailSheet(title: title, content: [card])
+                self.present(sheet, animated: true)
+            }, for: .touchUpInside)
+            dock.addArrangedSubview(button)
+        }
+        heroStack.addArrangedSubview(dock)
     }
     private func configureOutputCard(_ card: UIStackView) {
         card.axis = .vertical
