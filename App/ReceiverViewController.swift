@@ -591,6 +591,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     private let carLifeAddressField = UITextField()
     private let carLifeStatus = StatusLabel()
+    private let wiredLyricsSwitch = UISwitch()
+    private let wiredLyricsSizeField = UITextField()
     private func updateCarLifeStatus(_ message: String) {
         carLifeStatus.text = message
         carLifeCardStatus.text = message
@@ -3628,6 +3630,12 @@ extension ReceiverViewController {
         carLifeAddressField.text = defaults.string(forKey: "carLifeAddress")
         carLifeAddressField.keyboardType = .decimalPad
         carLifeAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
+        wiredLyricsSwitch.isOn = defaults.object(forKey: "wiredLyricsScroll") as? Bool ?? true
+        wiredLyricsSwitch.addTarget(self, action: #selector(wiredLyricsChanged), for: .valueChanged)
+        wiredLyricsSizeField.keyboardType = .numberPad
+        wiredLyricsSizeField.text = String(defaults.object(forKey: "wiredLyricsChunkSize") as? Int ?? 12)
+        wiredLyricsSizeField.addTarget(self, action: #selector(wiredLyricsChanged), for: .editingDidEnd)
+        receiver.applyWiredLyricsSettings(enabled: wiredLyricsSwitch.isOn, chunkSize: wiredLyricsChunkSize)
         updateCarLifeStatus(CWL("等待启动 CarPlay。"))
         updateAirPlayStatus(CWL("等待启动 CarPlay。"))
         videoOutputSwitch.isOn = defaults.object(forKey: "videoOutputEnabled") as? Bool ?? true
@@ -3661,6 +3669,19 @@ extension ReceiverViewController {
                 field.inputAccessoryView = toolbar
             }
         }
+    }
+
+    @objc private func wiredLyricsChanged() {
+        let chunk = min(max(Int(wiredLyricsSizeField.text ?? "") ?? 12, 4), 40)
+        wiredLyricsSizeField.text = String(chunk)
+        UserDefaults.standard.set(wiredLyricsSwitch.isOn, forKey: "wiredLyricsScroll")
+        UserDefaults.standard.set(chunk, forKey: "wiredLyricsChunkSize")
+        receiver.applyWiredLyricsSettings(enabled: wiredLyricsSwitch.isOn, chunkSize: chunk)
+        log(CWL("歌词滚动设置已更新（开关 {1}，每屏 {2} 字）", [wiredLyricsSwitch.isOn ? "开" : "关", String(chunk)]))
+    }
+
+    private var wiredLyricsChunkSize: Int {
+        min(max(Int(wiredLyricsSizeField.text ?? "") ?? 12, 4), 40)
     }
 
     @objc private func saveHeadUnitOutput() {
@@ -5417,12 +5438,51 @@ extension ReceiverViewController {
     }
 
     private func carLifeOutputSections() -> [SettingsSection] {
-        [
-            SettingsSection("CarLife", footer: CWL("车机与 iPhone 连同一个 Wi-Fi，打开车机上的 CarLife 后启动 CarPlay。使用 H.264，最高 1080p、30 FPS。"), [
-                .field(CWL("车机 IP 地址"), carLifeAddressField, placeholder: CWL("留空自动发现"))
+        let calibrationAction: SettingsRow = .action(
+            wiredTouchCalibrationTitle, icon: ("scope", QianMuTheme.accent)) { [unowned self] in
+                if self.receiver.wiredTouchCalibrationStage > 0 {
+                    self.receiver.cancelWiredTouchCalibration()
+                    self.log(CWL("已退出触摸校准"))
+                } else {
+                    self.receiver.beginWiredTouchCalibration()
+                    self.log(CWL("已进入触摸校准模式，请在车机屏幕上依次点四个角"))
+                }
+                self.reloadVisibleSettings()
+            }
+        let clearAction: SettingsRow = .action(CWL("清除校准"), icon: ("arrow.counterclockwise", .systemGray)) { [unowned self] in
+            self.receiver.clearWiredTouchCalibration()
+            self.reloadVisibleSettings()
+        }
+        let lyricsRow: SettingsRow = .action(CWL("把剪贴板的文字滚到车机"), icon: ("text.alignleft", .systemIndigo)) { [unowned self] in
+            let text = UIPasteboard.general.string ?? ""
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                self.log(CWL("剪贴板是空的：先把歌词复制过来"))
+                return
+            }
+            self.receiver.sendWiredLyrics(text)
+        }
+        let nowPlayingRow: SettingsRow = .action(CWL("发送当前曲目到车机"), icon: ("music.note", .systemPink)) { [unowned self] in
+            self.receiver.refreshWiredNowPlaying()
+        }
+        return [
+            SettingsSection("CarLife", footer: CWL("Type‑C 数据线直连车机，在车机上打开 CarLife。使用 H.264，最高 1080p、30 FPS。"), [] as [SettingsRow]),
+            SettingsSection(CWL("触摸校准"), footer: CWL("投屏连接后，请在车机屏幕上依次点击四个角：左上 → 右上 → 左下 → 右下。完成后会直接量出车机真实的触摸坐标范围，比按「UI 占比」推算更准。"), [
+                calibrationAction, clearAction
+            ]),
+            SettingsSection(CWL("歌词与元数据"), footer: CWL("车机仍截断时把「每屏字数」调小；滚动太慢时调大。"), [
+                .control(CWL("USB 歌词滚动"), icon: ("music.note.list", .systemTeal), wiredLyricsSwitch),
+                .field(CWL("每屏字数"), wiredLyricsSizeField, placeholder: "12"),
+                lyricsRow,
+                nowPlayingRow
             ]),
             SettingsSection(CWL("连接状态"), footer: CWL("CarLife 传输画面和触控，声音走 iPhone 与车机的蓝牙。"), [.note(carLifeStatus)])
         ]
+    }
+
+    private var wiredTouchCalibrationTitle: String {
+        let stage = receiver.wiredTouchCalibrationStage
+        if stage > 0 { return CWL("校准中 {1}/4，点这里取消", [String(stage)]) }
+        return CWL("开始四角校准")
     }
 
     private func carLinkDirectSections() -> [SettingsSection] {

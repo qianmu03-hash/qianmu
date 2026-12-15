@@ -19,6 +19,7 @@ import Foundation
 import ExternalAccessory
 import AVFAudio
 import UIKit
+import MediaPlayer
 
 // MARK: - 协议常量
 
@@ -695,7 +696,7 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     ///   - 底层写 FUN_1001be440：单次 write 上限 0x4000，写不动就退出本轮
     ///   - 写失败时若「最后一部分也写不进去」判定为阻塞超时，报
     ///     "有线 CarLife：写入阻塞 {1}s 超时（已写 {2}/{3} 字节，错误={4}，流状态={5}，App={6}）"
-    func send(_ data: Data) {
+    func send(_ data: Data, onBlocked: (() -> Void)? = nil) {
         queue.async { [weak self] in
             guard let self else { return }
             // [确认] 1.7.7 判定为 `streamStatus != 2 && streamStatus != 1` 才失败，
@@ -705,18 +706,16 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
                 self.onFailure?("有线 CarLife：输出流不可用")
                 return
             }
-            var remaining = data.count
-            var offset = 0
             let bytes = [UInt8](data)
-            while offset < remaining {
-                let chunk = min(WCL.writeChunkSize, remaining - offset)
-                let n = out.write(bytes, maxLength: chunk)
+            var offset = 0
+            while offset < data.count {
+                let chunk = min(WCL.writeChunkSize, data.count - offset)
+                let n = out.write(bytes.withUnsafeBufferPointer { $0.baseAddress! + offset }, maxLength: chunk)
                 if n <= 0 { break }
                 offset += n
-                remaining -= n
             }
             if offset < data.count {
-                self.onFailure?("有线 CarLife：写入阻塞超时（已写 \(offset)/\(data.count) 字节，流状态=\(out.streamStatus.rawValue)）")
+                onBlocked?()
             }
         }
     }
@@ -794,6 +793,24 @@ enum WCLPayloadBuilder {
         d.append(contentsOf: [0x00, 0x01, 0x00, 0x03])   // 字面量 0x10003
         return d
     }
+
+    /// 曲目/歌词（0x0035 mediaMetadata）。
+    /// [确认] 键值对编码与 deviceInfo 同源（protobuf 风格 varint）。
+    /// [推断] 字段号：1 标题、2 歌手、3 专辑、4 歌词分屏文本、5 已发屏序、6 总屏数；
+    ///        1.7.7 逐屏重发 0x0035 来滚动，这里按同构重建，待实车校准字段号。
+    static func musicMetadata(title: String, artist: String, album: String,
+                             lyrics: String? = nil, chunk: Int = 0, chunks: Int = 0) -> Data {
+        var d = Data()
+        put(&d, 1, title)
+        put(&d, 2, artist)
+        put(&d, 3, album)
+        if let lyrics, !lyrics.isEmpty {
+            put(&d, 4, lyrics)
+            put(&d, 5, chunk)
+            put(&d, 6, chunks)
+        }
+        return d
+    }
 }
 
 // MARK: - 上层状态机需要的回调
@@ -856,6 +873,34 @@ final class WiredCarLifeOutput {
     private var touchSamples = 0
     private var zeroTouchStreak = 0
 
+    // -- 四角校准（逆向自 1.7.7：「触摸校准 {1}/4」「触摸校准完成：原点 …，跨度 …」）--
+    /// 0 = 未校准；1…4 = 已点到第几个角。
+    private(set) var calibrationStage = 0
+    private var calibrationPoints: [(Int, Int)] = []
+    private var calibrationNeedsRelease = false
+    var isCalibrating: Bool { calibrationStage > 0 }
+    static let calibrationDefaultsKey = "QianMuWiredTouchCalibration"
+
+    // -- 积压 / 写失败容错（逆向自 1.7.7 的写入阻塞、积压丢 P 帧、写失败恢复）------
+    private var videoPauseUntil: TimeInterval = 0
+    private var videoBacklogFrames = 0
+    private(set) var videoDroppedByBacklog = 0
+    private var writeFailureStreak = 0
+    private var videoWriteBlocked = false
+    private var lastKeyframeRequestAt: TimeInterval = 0
+    private var adaptiveKeyframeInterval: TimeInterval = 2
+    private var lastWriteFailureLogAt: TimeInterval = 0
+    private(set) var videoSentFrames = 0
+    /// 车机在音频应答里说「不要 PCM」后置 false。[确认] 日志「我们在发 PCM 但车机不要」。
+    private var audioPCMWanted = true
+
+    // -- 歌词滚动（逆向自 1.7.7：「歌词滚动已启动（每屏 {1} 字，共 {2} 字，{3} 屏）」）--
+    var lyricsScrollEnabled = true
+    var lyricsChunkSize = 12
+    private var lyricsChunks: [String] = []
+    private var lyricsTickScheduled = false
+    private var pendingTrack: (title: String, artist: String, album: String)?
+
     var onLog: ((String) -> Void)?
 
     func start(log: @escaping (String) -> Void) {
@@ -873,6 +918,11 @@ final class WiredCarLifeOutput {
             self?.handleFrame(framed)
         }
         transport.start()
+        // 上次量到的四角校准直接复用，插上就该点得准
+        if let saved = UserDefaults.standard.array(forKey: Self.calibrationDefaultsKey) as? [Double], saved.count == 4 {
+            calibration = (saved[0], saved[1], saved[2], saved[3])
+            onLog?("有线 CarLife：沿用上次触摸校准（原点 \(Int(saved[0])),\(Int(saved[1]))，跨度 \(Int(saved[2]))×\(Int(saved[3]))）")
+        }
         onLog?("开始启动有线 CarLife 投屏")
     }
 
@@ -984,6 +1034,23 @@ final class WiredCarLifeOutput {
 
     /// [确认] 触摸坐标归一化 + 范围观测 + 连续 (0,0) 检测 + 四角校准。
     private func ingestTouch(action: Int, x: Int, y: Int) {
+        // 校准模式：只收四个角的按下点，抬起来之后才收下一个角
+        if calibrationStage > 0 {
+            if action == 2 { calibrationNeedsRelease = false; return }
+            guard !calibrationNeedsRelease else { return }
+            calibrationNeedsRelease = true
+            let corners = ["左上", "右上", "左下", "右下"]
+            calibrationPoints.append((x, y))
+            let index = min(calibrationPoints.count - 1, 3)
+            onLog?("触摸校准 \(calibrationPoints.count)/4：\(corners[index]) (\(x),\(y))")
+            if calibrationPoints.count >= 4 {
+                finishTouchCalibration()
+            } else {
+                onLog?("请点车机屏幕的\(corners[calibrationPoints.count])角")
+            }
+            return
+        }
+
         touchSamples += 1
         observedTouchRange.minX = min(observedTouchRange.minX, x)
         observedTouchRange.maxX = max(observedTouchRange.maxX, x)
@@ -1004,6 +1071,60 @@ final class WiredCarLifeOutput {
         } else {
             delegate?.wiredCarLifeDidReceiveTouch(action: action, x: x, y: y)
         }
+    }
+
+    // -- 四角校准 -------------------------------------------------------------
+
+    /// 开始四角校准。[确认] 1.7.7 文案：「已进入校准模式…依次点四个角」「请点车机屏幕的左上角」。
+    func beginTouchCalibration() {
+        calibrationStage = 1
+        calibrationPoints.removeAll()
+        calibrationNeedsRelease = false
+        onLog?("已进入校准模式回到首页并投屏，然后在车机屏幕上依次点四个角。")
+        onLog?("请点车机屏幕的左上角")
+    }
+
+    func cancelTouchCalibration() {
+        calibrationStage = 0
+        calibrationPoints.removeAll()
+        calibrationNeedsRelease = false
+    }
+
+    /// 清除已保存的校准（点不准时重来）。
+    func clearTouchCalibration() {
+        calibration = nil
+        observedTouchRange = (Int.max, Int.min, Int.max, Int.min)
+        UserDefaults.standard.removeObject(forKey: Self.calibrationDefaultsKey)
+        onLog?("触摸校准已清除，点触回退到按车机上报尺寸换算")
+    }
+
+    var calibrationSummary: String {
+        guard let c = calibration else { return calibrationStage > 0 ? "校准中 \(calibrationStage)/4" : "未校准" }
+        return "原点 (\(Int(c.originX)),\(Int(c.originY)))，跨度 \(Int(c.spanX))×\(Int(c.spanY))"
+    }
+
+    private func finishTouchCalibration() {
+        let xs = calibrationPoints.map { $0.0 }
+        let ys = calibrationPoints.map { $0.1 }
+        let minX = xs.min() ?? 0, maxX = xs.max() ?? 0
+        let minY = ys.min() ?? 0, maxY = ys.max() ?? 0
+        let spanX = maxX - minX, spanY = maxY - minY
+        calibrationStage = 0
+        calibrationPoints.removeAll()
+        calibrationNeedsRelease = false
+        // [确认] 1.7.7：「触摸校准失败：跨度过小（{1}×{2}），请重新点满四个角」
+        guard spanX > 40, spanY > 40 else {
+            onLog?("触摸校准失败：跨度过小（\(spanX)×\(spanY)），请重新点满四个角")
+            return
+        }
+        let value = (originX: Double(minX), originY: Double(minY), spanX: Double(spanX), spanY: Double(spanY))
+        calibration = value
+        UserDefaults.standard.set([value.originX, value.originY, value.spanX, value.spanY],
+                                  forKey: Self.calibrationDefaultsKey)
+        onLog?("触摸校准完成：原点 (\(minX),\(minY))，跨度 \(spanX)×\(spanY)")
+        onLog?("触摸校准已完成，点哪里都对了")
+        delegate?.wiredCarLifeDidReportTouchCalibration(originX: value.originX, originY: value.originY,
+                                                       spanX: value.spanX, spanY: value.spanY)
     }
 
     // -- 出站序列 -----------------------------------------------------------
@@ -1028,6 +1149,16 @@ final class WiredCarLifeOutput {
         if f.payload.first != 0 {
             sendControl(.screenOn, payload: Data())
             onLog?("有线 CarLife：音源疑似切走，已重发 SCREEN_ON 保持画面")
+        }
+        // [确认] 1.7.7：「我们在发 PCM 但车机不要…」——车机明确拒绝时不硬塞，省电也避免卡写
+        if f.payload.count > 1, f.payload[1] == 0 {
+            if audioPCMWanted {
+                audioPCMWanted = false
+                onLog?("有线 CarLife：我们在发 PCM 但车机不要，已停发 PCM，声音留在 iPhone")
+            }
+        } else if !audioPCMWanted {
+            audioPCMWanted = true
+            onLog?("有线 CarLife：车机重新要 PCM，恢复音频发送")
         }
     }
 
@@ -1055,6 +1186,12 @@ final class WiredCarLifeOutput {
         onLog?("有线 CarLife：握手完成，正在发送画面")
         delegate?.wiredCarLifeRequiresKeyframe("有线 CarLife 握手完成")
         startAudioPlayback()
+        // 1.7.7：「已记下曲目…等起播序列一起发」——握手完再把曲目补发一次
+        if let track = pendingTrack {
+            onLog?("有线 CarLife：已记下曲目「\(track.title) / \(track.artist)」，起播序列一并补发")
+            updateTrack(title: track.title, artist: track.artist, album: track.album)
+        }
+        refreshNowPlayingLyrics()
     }
 
     /// [确认] FUN_1001af4e0：音频通道开启后进入「等待 PCM」状态。
@@ -1085,13 +1222,61 @@ final class WiredCarLifeOutput {
             waitingForKeyframe = false
             onLog?("有线 CarLife：关键帧已发出，解除等待并开始正常推流")
         }
+        let now = ProcessInfo.processInfo.systemUptime
+        // 写入恢复：过了阻塞窗口就清零计数，避免一次卡顿永远丢帧
+        if now >= videoPauseUntil {
+            videoBacklogFrames = 0
+            if videoWriteBlocked {
+                videoWriteBlocked = false
+                writeFailureStreak = 0
+                onLog?("有线 CarLife：写入稳定，关键帧间隔放宽到 \(Int(adaptiveKeyframeInterval)) 秒")
+            }
+        }
+        // [确认] 1.7.7：「写入受阻，暂停视频 500 毫秒让缓冲排空」——阻塞期内只放关键帧
+        if now < videoPauseUntil, !isKeyframe {
+            videoDroppedByBacklog += 1
+            return
+        }
+        // [确认] 1.7.7：「积压丢弃 P 帧」+ 触发一次关键帧请求
+        if videoBacklogFrames > 30, !isKeyframe {
+            videoDroppedByBacklog += 1
+            if now - lastKeyframeRequestAt > adaptiveKeyframeInterval {
+                lastKeyframeRequestAt = now
+                onLog?("有线 CarLife 积压丢弃 P 帧（已丢 \(videoDroppedByBacklog) 帧），请求关键帧")
+                delegate?.wiredCarLifeRequiresKeyframe("有线 CarLife 积压丢弃 P 帧")
+            }
+            return
+        }
+        videoBacklogFrames += 1
+        videoSentFrames += 1
         let inner = WCLCodec.encodeMedia(WCLMediaFrame(channel: 0, flag: isKeyframe ? 1 : 0, data: nalu),
                                          timestamp: 0)
-        transport.send(WCLCodec.encode(inner, type: .media))
+        transport.send(WCLCodec.encode(inner, type: .media)) { [weak self] in
+            self?.handleVideoWriteBlocked()
+        }
+    }
+
+    /// [确认] 1.7.7 的写阻塞处理：暂停视频 500ms、写失败连续 3 次收紧关键帧间隔、稳定后放宽回 2s。
+    private func handleVideoWriteBlocked() {
+        let now = ProcessInfo.processInfo.systemUptime
+        videoBacklogFrames = max(0, videoBacklogFrames - 1)
+        videoPauseUntil = now + 0.5
+        writeFailureStreak += 1
+        adaptiveKeyframeInterval = 2
+        if !videoWriteBlocked {
+            videoWriteBlocked = true
+            onLog?("有线 CarLife：写入受阻，暂停视频 500 毫秒让缓冲排空；关键帧间隔收紧到 2 秒")
+        }
+        if writeFailureStreak >= 3, now - lastWriteFailureLogAt > 5 {
+            lastWriteFailureLogAt = now
+            onLog?("有线 CarLife 写失败恢复：连续 \(writeFailureStreak) 次写入阻塞，重新请求关键帧并继续丢 P 帧")
+            delegate?.wiredCarLifeRequiresKeyframe("有线 CarLife 写失败恢复")
+        }
     }
 
     func sendAudioPCM(_ pcm: Data, timestamp: UInt64) {
         guard streaming else { return }
+        guard audioPCMWanted else { return }
         let inner = WCLCodec.encodeAudio(WCLAudioFrame(channel: 0, flag: 0,
                                                        timestamp: timestamp, data: pcm))
         transport.send(WCLCodec.encode(inner, type: .audio))
@@ -1126,6 +1311,77 @@ final class WiredCarLifeOutput {
         }
         flush()
         for nalu in nalus where !nalu.isEmpty { sendVideoFrame(nalu, isKeyframe: keyframe) }
+    }
+
+    // -- 曲目与歌词（0x0035 元数据通道）----------------------------------------
+
+    /// 曲目更新。[确认] 1.7.7：「曲目更新「{1} / {2}」，0x0035 {3} 字节（第 {4} 次）」。
+    func updateTrack(title: String, artist: String, album: String = "") {
+        pendingTrack = (title, artist, album)
+        guard streaming else {
+            onLog?("有线 CarLife：已记下曲目「\(title) / \(artist)」，等起播序列一起发")
+            return
+        }
+        let payload = WCLPayloadBuilder.musicMetadata(title: title, artist: artist, album: album)
+        sendControl(.mediaMetadata, payload: payload)
+        onLog?("有线 CarLife：曲目更新「\(title) / \(artist)」，0x0035 \(payload.count) 字节")
+    }
+
+    /// 把一段文本按「每屏字数」分屏滚到车机。[确认] 1.7.7：「歌词滚动已启动（每屏 {1} 字，共 {2} 字，{3} 屏）」。
+    func startLyricsScroll(text: String) {
+        guard lyricsScrollEnabled else { return }
+        guard streaming else {
+            onLog?("有线 CarLife：歌词滚动未开始（尚未握手），握手后自动补发")
+            return
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        stopLyricsScroll()
+        let size = max(4, min(lyricsChunkSize, 40))
+        var chunks: [String] = []
+        var cursor = trimmed.startIndex
+        while cursor < trimmed.endIndex {
+            let end = trimmed.index(cursor, offsetBy: size, limitedBy: trimmed.endIndex) ?? trimmed.endIndex
+            chunks.append(String(trimmed[cursor..<end]))
+            cursor = end
+        }
+        lyricsChunks = Array(chunks.prefix(200))
+        onLog?("有线 CarLife：歌词滚动已启动（每屏 \(size) 字，共 \(trimmed.count) 字，\(lyricsChunks.count) 屏）")
+        tickLyrics()
+    }
+
+    func stopLyricsScroll() {
+        lyricsChunks.removeAll()
+        lyricsTickScheduled = false
+    }
+
+    private func tickLyrics() {
+        guard !lyricsChunks.isEmpty else { return }
+        let line = lyricsChunks.removeFirst()
+        let track = pendingTrack ?? (title: "", artist: "", album: "")
+        let payload = WCLPayloadBuilder.musicMetadata(title: track.title, artist: track.artist,
+                                                     album: track.album, lyrics: line,
+                                                     chunk: max(0, lyricsChunks.count), chunks: lyricsChunks.count + 1)
+        sendControl(.mediaMetadata, payload: payload)
+        guard !lyricsChunks.isEmpty, !lyricsTickScheduled else { return }
+        lyricsTickScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self else { return }
+            self.lyricsTickScheduled = false
+            self.tickLyrics()
+        }
+    }
+
+    /// 从系统 Now Playing 取曲目并滚动（拿不到就安静跳过，不打扰用户）。
+    func refreshNowPlayingLyrics() {
+        let info = MPNowPlayingInfoCenter.default().nowPlayingInfo
+        let title = (info?[MPMediaItemPropertyTitle] as? String) ?? ""
+        let artist = (info?[MPMediaItemPropertyArtist] as? String) ?? ""
+        let album = (info?[MPMediaItemPropertyAlbumTitle] as? String) ?? ""
+        guard !title.isEmpty else { return }
+        updateTrack(title: title, artist: artist, album: album)
+        let text = [title, artist, album].filter { !$0.isEmpty }.joined(separator: " · ")
+        startLyricsScroll(text: text)
     }
 }
 

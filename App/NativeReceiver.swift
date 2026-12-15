@@ -99,6 +99,23 @@ final class NativeReceiver {
     var onCarLifeState: ((String) -> Void)?
     private let wiredCarLife = WiredCarLifeOutput()
     var onWiredCarLifeState: ((String) -> Void)?
+
+    // MARK: 有线 CarLife：校准 / 歌词透传
+    /// 开始四角校准（车机上依次点 左上→右上→左下→右下）。
+    func beginWiredTouchCalibration() { wiredCarLife.beginTouchCalibration() }
+    func cancelWiredTouchCalibration() { wiredCarLife.cancelTouchCalibration() }
+    func clearWiredTouchCalibration() { wiredCarLife.clearTouchCalibration() }
+    var wiredTouchCalibrationStage: Int { wiredCarLife.calibrationStage }
+    var wiredTouchCalibrationSummary: String { wiredCarLife.calibrationSummary }
+    func applyWiredLyricsSettings(enabled: Bool, chunkSize: Int) {
+        wiredCarLife.lyricsScrollEnabled = enabled
+        wiredCarLife.lyricsChunkSize = chunkSize
+    }
+    func sendWiredLyrics(_ text: String) { wiredCarLife.startLyricsScroll(text: text) }
+    func refreshWiredNowPlaying() { wiredCarLife.refreshNowPlayingLyrics() }
+    var wiredStatistics: String {
+        "视频帧 \(wiredCarLife.videoSentFrames)，积压丢弃 \(wiredCarLife.videoDroppedByBacklog)"
+    }
     var onCarLinkState: ((String) -> Void)?
     var onCarLinkPairing: ((CarLinkDirect.PairingRequest, UUID) -> Void)?
     var onCarLinkPairingEnded: (() -> Void)?
