@@ -1864,6 +1864,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     /// 只检查能在本机确定的事，不做猜测；结果用人话列出，并给可直接执行的下一步
     private func runSmartDiagnosis() {
+        probeCarLifeAccessory()
         var problems: [String] = []
         if !isOnCarWiFi {
             problems.append("· 手机现在没连车机 Wi-Fi（在用蜂窝流量），车机收不到画面")
@@ -3415,11 +3416,31 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     @objc private func copyLog() { UIPasteboard.general.string = lines.joined(separator: "\n") }
     // MARK: - 型格车机只有 CarLife
 
-    /// 车机 USB 是否插着（认 CarLife 协议），返回车机名。
-    private var attachedCarLifeAccessoryName: String? {
-        EAAccessoryManager.shared().connectedAccessories.first {
-            $0.protocolStrings.contains(WCL.vehicleProtocol)
-        }?.name
+    /// 车机 USB 是否插着（认 CarLife 协议）。
+    ///
+    /// EAAccessoryManager 的 connectedAccessories 可能很慢，**不能在主线程调**（会卡 UI）。
+    /// 这里只在后台探针队列里读，主线程只用缓存值。
+    private var attachedCarLifeNameCache: String?
+    private let eaProbeQueue = DispatchQueue(label: "com.Jan.Crelay.ea.probe")
+    private var eaProbeStarted = false
+
+    private var attachedCarLifeAccessoryName: String? { attachedCarLifeNameCache }
+
+    /// 后台探针：读一次配件列表并回主线程更新缓存。
+    private func probeCarLifeAccessory() {
+        eaProbeQueue.async { [weak self] in
+            let name = EAAccessoryManager.shared().connectedAccessories.first {
+                $0.protocolStrings.contains(WCL.vehicleProtocol)
+            }?.name
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard name != self.attachedCarLifeNameCache else { return }
+                self.attachedCarLifeNameCache = name
+                if let name, self.running == false {
+                    self.log(CWL("检测到车机「{1}」的 USB", [name]))
+                }
+            }
+        }
     }
 
     /// 插着车机却停在「浏览器」时自动切回 CarLife：型格车机没有浏览器，浏览器模式在这台车上永远连不上。
@@ -3439,11 +3460,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private func startCarLifeAccessoryWatch() {
         guard !carLifeAccessoryWatching else { return }
         carLifeAccessoryWatching = true
+        // 首次访问 EAAccessoryManager 放后台，避免在 UI 初始化时阻塞主线程。
+        eaProbeQueue.async { _ in EAAccessoryManager.shared() }
         EAAccessoryManager.shared().registerForLocalNotifications()
         let center = NotificationCenter.default
-        carLifeAccessoryObservers.append(center.addObserver(forName: .EAAccessoryDidConnect, object: nil, queue: .main) { [weak self] _ in
-            self?.alignOutputModeWithCarLife()
+        carLifeAccessoryObservers.append(center.addObserver(forName: .EAAccessoryDidConnect, object: nil, queue: nil) { [weak self] _ in
+            self?.probeCarLifeAccessory()
         })
+        carLifeAccessoryObservers.append(center.addObserver(forName: .EAAccessoryDidDisconnect, object: nil, queue: nil) { [weak self] _ in
+            self?.probeCarLifeAccessory()
+        })
+        probeCarLifeAccessory()
         alignOutputModeWithCarLife()
     }
 
@@ -5448,6 +5475,7 @@ extension ReceiverViewController {
                 d.removeObject(forKey: "touchCalSpanY")
                 self.receiver.startWiredTouchCalibration()
             },
+            .info("链路状态", receiver.wiredCarLifeReport()),
             .info("车机屏幕", size.width > 0 ? "\(size.width)×\(size.height) @\(size.fps)" : CWL("未上报")),
             .info("校准状态", UserDefaults.standard.bool(forKey: "touchCalibrationActive")
                    ? CWL("正在采点，请在车机上点四个角") : CWL("未校准（按车机屏幕归一化）"))
