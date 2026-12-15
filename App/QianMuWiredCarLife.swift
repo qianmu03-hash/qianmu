@@ -470,6 +470,8 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     /// 半包粘包的累积缓冲。[确认] 与 readBuffer 字段一致。
     private(set) var readBuffer = Data()
     private(set) var skippedFrames = 0
+    /// 已收帧计数，用于给逐帧日志限流。
+    private var frameLogCount = 0
     private var registeredForNotifications = false
     private(set) var observers: [NSObjectProtocol] = []
     private var accessory: EAAccessory?
@@ -722,9 +724,14 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
                         onLog?("有线 CarLife：跳过 1 帧无法解析的数据（累计 \(skippedFrames)，缓冲区剩 \(readBuffer.count) 字节）")
                     }
                 } else {
-                    // 原始内部帧先落一份十六进制，便于实车比对字段顺序。
-                    onLog?("有线 CarLife：收到 type=\(type.rawValue) len=\(payload.count) " +
-                           payload.prefix(24).map { String(format: "%02x", $0) }.joined())
+                    // 原始内部帧只在前几帧打十六进制，之后每 200 帧一次。
+                    // 每帧都打会把日志直接灌到主线程（NSLog + UI 刷新），车机上表现就是卡死。
+                    frameLogCount += 1
+                    let n = frameLogCount
+                    if n <= 5 || n % 200 == 0 {
+                        onLog?("有线 CarLife：收到 type=\(type.rawValue) len=\(payload.count) 第\(n)帧 " +
+                               payload.prefix(24).map { String(format: "%02x", $0) }.joined())
+                    }
                     onFrame?(frameContainer(type: type, payload: payload))
                 }
             }
