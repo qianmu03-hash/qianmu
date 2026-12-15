@@ -266,6 +266,30 @@ final class QianMuLiveConsole: UIView {
             key: "wifi",
             title: "热点信息要核对",
             advice: "确认车机热点已开、名称密码与预设一致；5GHz 连不上时改用 2.4GHz。")),
+        Rule(all: ["花屏"], hint: Hint(
+            key: "corrupt",
+            title: "画面花屏",
+            advice: "先停止投屏再重新开始；还花就到设置里把画面尺寸和帧率改小一档（尺寸须为偶数）。")),
+        Rule(all: ["有画面没声音"], hint: Hint(
+            key: "nosound",
+            title: "有画面没声音",
+            advice: "先确认车机音量与媒体源选了本通道；若手机正在用蓝牙放歌，iOS 把声音交给了蓝牙，就不会有声音送过来——断开手机蓝牙再重投。")),
+        Rule(all: ["没有音频在播放"], hint: Hint(
+            key: "nomedia",
+            title: "没有声音属正常",
+            advice: "当前没有音乐在播、也没有导航播报或 Siri，没有声音流是正常的，不是故障。")),
+        Rule(all: ["本地网络"], hint: Hint(
+            key: "localnet",
+            title: "本地网络权限没给",
+            advice: "到系统设置 → 隐私与安全性 → 本地网络，允许 QianMu；iOS 18 之后这项必须开，否则连不上设备。")),
+        Rule(all: ["关键帧"], hint: Hint(
+            key: "keyframe",
+            title: "正在等车机回画面",
+            advice: "车机在等关键帧，通常几秒内自己恢复；反复出现就降一档分辨率或帧率。")),
+        Rule(all: ["重新签发"], hint: Hint(
+            key: "sign",
+            title: "签名或激活问题",
+            advice: "用你的签名工具重新签一次覆盖安装；提示激活相关时把请求码发给签发方。")),
         Rule(all: ["车机没有连过来"], hint: Hint(
             key: "carlife-wire",
             title: "车机没连过来",
