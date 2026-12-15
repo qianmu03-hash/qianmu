@@ -19,6 +19,7 @@ import Foundation
 import ExternalAccessory
 import AVFAudio
 import UIKit
+import MediaPlayer
 
 // MARK: - 协议常量
 
@@ -732,11 +733,7 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
         let bytes = [UInt8](data)
         while offset < remaining {
             let chunk = min(WCL.writeChunkSize, remaining - offset)
-            // 按已写偏移推进指针，否则半包阻塞恢复后会把同一段重写
-            let n: Int = bytes.withUnsafeBufferPointer { buf in
-                guard let base = buf.baseAddress else { return -1 }
-                return out.write(base.advanced(by: offset), maxLength: chunk)
-            }
+            let n = out.write(bytes, maxLength: chunk)
             if n <= 0 { break }
             offset += n
             remaining -= n
@@ -1647,8 +1644,26 @@ extension WiredCarLifeOutput {
         lyricTimer = nil
     }
 
+    /// 本机正在播的歌曲。千慕没有现成的 Now Playing 数据源，这里从 MPNowPlayingInfoCenter 取，
+    /// 取到就喂给歌词滚动（1.7.7 的标题来源是它自己的 IAP2 Now Playing 解析）。
+    private var lastNowPlayingPoll: Date?
+
+    private func pullNowPlayingIfNeeded() {
+        let now = Date()
+        guard lastNowPlayingPoll == nil || now.timeIntervalSince(lastNowPlayingPoll!) > 1.0 else { return }
+        lastNowPlayingPoll = now
+        let info = MPNowPlayingInfoCenter.default().nowPlayingInfo
+        let title = info?[MPMediaItemPropertyTitle] as? String ?? ""
+        let artist = info?[MPMediaItemPropertyArtist] as? String ?? ""
+        guard !title.isEmpty || !artist.isEmpty else { return }
+        let composed = title.isEmpty ? artist : (artist.isEmpty ? title : "\(title) / \(artist)")
+        guard composed != lyricFullTitle else { return }
+        updateTrack(title: title, artist: artist)
+    }
+
     /// 50ms 一 tick：先处理停顿，再推进窗口；窗口变化时才下发元数据，避免占带宽。
     private func lyricTick() {
+        pullNowPlayingIfNeeded()
         guard !lyricCharacters.isEmpty, lyricWindowWidth > 0 else { return }
         if lyricPauseRemaining > 0 {
             lyricPauseRemaining -= 1
