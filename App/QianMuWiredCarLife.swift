@@ -1103,6 +1103,8 @@ final class WiredCarLifeOutput {
             self?.handleFrame(framed)
         }
         transport.start()
+        // 歌词引擎常驻：标题由 MPNowPlayingInfoCenter 轮询填充，有歌就自动滚。
+        startLyricMarquee()
         onLog?("开始启动有线 CarLife 投屏")
     }
 
@@ -1617,27 +1619,41 @@ extension WiredCarLifeOutput {
         startLyricMarquee()
     }
 
-    /// 启动歌词滚动。1.7.7 的步骤：取消旧定时器 → 清 marquee → 读开关 → 拆字符 → 起 50ms 定时器。
+    /// 启动歌词引擎：起一个 50ms 定时器常驻，标题由 `pullNowPlayingIfNeeded` 按需填充。
+    /// 1.7.7 的步骤：取消旧定时器 → 清 marquee → 读开关 → 拆字符 → 起 50ms 定时器。
     func startLyricMarquee() {
-        stopLyricMarquee()
-        lyricCharacters = Array(lyricFullTitle)
-        let chars = lyricCharacters
-        guard !chars.isEmpty else { return }
-
-        // 每屏字数按屏宽估算（1.7.7 存在 marquee.width，随屏幕尺寸走）。
-        let perScreen = max(6, Int(max(vehicleDisplaySize.width, 1)) / 16)
-        lyricWindowWidth = perScreen
-        lyricStart = 0
-        lyricPauseRemaining = 0
-        lyricWindowCount = (chars.count + perScreen - 1) / perScreen
-        lyricLastWindow = String(chars.prefix(perScreen))
+        guard lyricScrollEnabled else { return }
+        rebuildLyricWindow()
+        guard lyricTimer == nil else { return }
 
         let timer = DispatchSource.makeTimerSource(queue: timerQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(50), leeway: .milliseconds(10))
         timer.setEventHandler { [weak self] in self?.lyricTick() }
         lyricTimer = timer
         timer.resume()
-        onLog?("有线 CarLife：歌词滚动已启动（每屏 \(perScreen) 字，共 \(chars.count) 字，\(lyricWindowCount) 屏）")
+        if !lyricCharacters.isEmpty {
+            onLog?("有线 CarLife：歌词滚动已启动（每屏 \(lyricWindowWidth) 字，共 \(lyricCharacters.count) 字，\(lyricWindowCount) 屏）")
+        }
+    }
+
+    /// 按当前标题重建分屏。每屏字数按车机屏宽估算（1.7.7 的 marquee.width 随屏幕走）。
+    private func rebuildLyricWindow() {
+        stopLyricMarquee()
+        lyricCharacters = Array(lyricFullTitle)
+        guard !lyricCharacters.isEmpty else {
+            lyricWindowWidth = 0
+            lyricWindowCount = 0
+            lyricStart = 0
+            lyricPauseRemaining = 0
+            lyricLastWindow = ""
+            return
+        }
+        let perScreen = max(6, Int(max(vehicleDisplaySize.width, 1)) / 16)
+        lyricWindowWidth = perScreen
+        lyricStart = 0
+        lyricPauseRemaining = 0
+        lyricWindowCount = (lyricCharacters.count + perScreen - 1) / perScreen
+        lyricLastWindow = String(lyricCharacters.prefix(perScreen))
     }
 
     func stopLyricMarquee() {
