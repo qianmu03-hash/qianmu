@@ -359,22 +359,32 @@ enum WCLCodec {
 
     // ---- 拆帧 -----------------------------------------------------------------
 
-    /// 外层长度上限，与 1.7.7 的 `cmp w8, #0x0800, lsl #12` 一致。
+    /// 头部允许的最大长度（也是单帧上限），与 1.7.7 的 `cmp w8, #0x0800, lsl #12` 一致。
     static let maxPayloadLength: UInt32 = 0x0800_0000
 
     /// 从累积缓冲区尝试取出一帧。返回 (类型, 内部帧, 消费的字节数)；不足则返回 nil。
     ///
     /// 头部布局：[类型: BE32][长度: BE32][内部帧: N]
     /// 旧实现用 `buffer.first` 当类型判别（首字节恒为 0x00），会把每一帧都判成未知而丢弃。
-    static func decodeContainer(_ buffer: inout Data) -> (type: WCLFrameType, payload: Data, consumed: Int)? {
-        guard buffer.count >= 8 else { return nil }
-        guard let len = BE.u32(buffer, 4), len <= maxPayloadLength else { return nil }
+    ///
+    /// 健壮性：长度非法时不原地卡死，返回 `.stuck` 让调用方按字节重同步；
+    /// 否则一个对不上的长度字段会让缓冲区永远不前进，最终把 App 拖死。
+    enum DecodeResult {
+        case frame(type: WCLFrameType, payload: Data, consumed: Int)
+        case needMore
+        case stuck
+    }
+
+    static func decodeContainer(_ buffer: inout Data) -> DecodeResult {
+        guard buffer.count >= 8 else { return .needMore }
+        let len = BE.u32(buffer, 4) ?? 0
+        guard len <= maxPayloadLength else { return .stuck }
         let total = 8 + Int(len)
-        guard buffer.count >= total else { return nil }
+        guard buffer.count >= total else { return .needMore }
         let rawType = UInt8(truncatingIfNeeded: BE.u32(buffer, 0) ?? 0)
         let payload = buffer.subdata(in: 8..<total)
         buffer.removeFirst(total)
-        return (WCLFrameType(rawValue: rawType) ?? .unknown, payload, total)
+        return .frame(WCLFrameType(rawValue: rawType) ?? .unknown, payload, total)
     }
 
     /// 解析 control 内部帧。[确认] 最小 7 字节、读 +2/+4/+6 的 u16。
@@ -652,11 +662,13 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
             // [确认] 事件 2：循环读满 0x8000 直到 hasBytesAvailable 为假。
             guard let inp = input else { return }
             var buf = [UInt8](repeating: 0, count: WCL.readChunkSize)
-            while inp.hasBytesAvailable {
+            // 单次事件最多读 64 块：避免车机持续发数据时把队列占死、旧帧越堆越多。
+            var reads = 0
+            while inp.hasBytesAvailable, reads < 64 {
                 let n = inp.read(&buf, maxLength: WCL.readChunkSize)
-                if n < 0 { break }
-                if n == 0 { break }
+                if n <= 0 { break }
                 readBuffer.append(buf, count: n)
+                reads += 1
             }
             drainBuffer()
 
@@ -678,24 +690,50 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
         }
     }
 
+    /// 缓冲区上限：超过就整体丢弃重同步，绝不无限增长（否则会把 App 拖死）。
+    static let maxReadBufferBytes = 2 * 1024 * 1024
+
     /// 反复调用拆帧器直到取不出完整帧。
-    /// 未知类型也要把该帧消费掉，否则缓冲区永远卡在这一帧上（1.7.7 同样直接丢弃）。
+    /// 未知类型也要把该帧消费掉；长度字段对不上时按字节重同步，不能原地卡死。
     private func drainBuffer() {
+        var resyncs = 0
         while true {
             let before = readBuffer.count
-            guard let (type, payload, consumed) = WCLCodec.decodeContainer(&readBuffer) else { break }
-            if case .unknown = type {
-                if skippedFrames < WCL.maxSkippedFrameLogs {
-                    skippedFrames += 1
-                    onLog?("有线 CarLife：跳过 1 帧无法解析的数据（累计 \(skippedFrames)，缓冲区剩 \(readBuffer.count) 字节）")
+            switch WCLCodec.decodeContainer(&readBuffer) {
+            case .needMore:
+                return
+            case .stuck:
+                // 长度字段不合理：丢掉 1 字节继续找下一帧，最多连续 64 次后整段清空。
+                resyncs += 1
+                if readBuffer.isEmpty { return }
+                readBuffer.removeFirst(1)
+                if resyncs == 1 || resyncs == 64 {
+                    onLog?("有线 CarLife：帧长度字段对不上，正在重同步（累计 \(resyncs) 次，缓冲 \(readBuffer.count) 字节）")
                 }
-            } else {
-                // 原始内部帧先落一份十六进制，便于实车比对字段顺序。
-                onLog?("有线 CarLife：收到 type=\(type.rawValue) len=\(payload.count) " +
-                       payload.prefix(24).map { String(format: "%02x", $0) }.joined())
-                onFrame?(frameContainer(type: type, payload: payload))
+                if resyncs >= 64 {
+                    readBuffer.removeAll()
+                    resyncs = 0
+                }
+            case let .frame(type, payload, _):
+                resyncs = 0
+                if case .unknown = type {
+                    if skippedFrames < WCL.maxSkippedFrameLogs {
+                        skippedFrames += 1
+                        onLog?("有线 CarLife：跳过 1 帧无法解析的数据（累计 \(skippedFrames)，缓冲区剩 \(readBuffer.count) 字节）")
+                    }
+                } else {
+                    // 原始内部帧先落一份十六进制，便于实车比对字段顺序。
+                    onLog?("有线 CarLife：收到 type=\(type.rawValue) len=\(payload.count) " +
+                           payload.prefix(24).map { String(format: "%02x", $0) }.joined())
+                    onFrame?(frameContainer(type: type, payload: payload))
+                }
             }
-            if readBuffer.count == before { break }
+            if readBuffer.count == before { return }
+            if readBuffer.count > Self.maxReadBufferBytes {
+                onLog?("有线 CarLife：接收缓冲超过上限，已整体清空重同步")
+                readBuffer.removeAll()
+                return
+            }
         }
     }
 
@@ -905,6 +943,19 @@ final class WiredCarLifeOutput {
 
     let transport = WiredCarLifeTransport()
 
+    /// 链路自检摘要：把「卡在哪一步」直接显示在设置页，省掉猜。
+    private(set) var report: [String] = []
+
+    private func mark(_ text: String) {
+        report.append(text)
+        if report.count > 12 { report.removeFirst(report.count - 12) }
+    }
+
+    func wiredDiagnosticText() -> String {
+        if report.isEmpty { return "未启动" }
+        return report.joined(separator: " / ")
+    }
+
     /// 是否正在推流。[确认] streaming 字段。
     private(set) var streaming = false
     /// 是否等待关键帧。[确认] waitingForKeyframe 字段。
@@ -1096,12 +1147,16 @@ final class WiredCarLifeOutput {
             self?.delegate?.wiredCarLifeDidFail(m)
         }
         transport.onState = { [weak self] s in
+            self?.mark("状态:\(s.rawValue)")
             self?.onLog?("有线 CarLife：\(s.rawValue)")
             self?.delegate?.wiredCarLifeDidUpdateState(s.rawValue)
         }
         transport.onFrame = { [weak self] framed in
-            self?.handleFrame(framed)
+            guard let self else { return }
+            if self.report.last != "收到车机帧" { self.mark("收到车机帧") }
+            self.handleFrame(framed)
         }
+        mark("已启动")
         transport.start()
         // 歌词引擎常驻：标题由 MPNowPlayingInfoCenter 轮询填充，有歌就自动滚。
         startLyricMarquee()
@@ -1152,6 +1207,7 @@ final class WiredCarLifeOutput {
         }
         switch cmd.slotIndex {
         case WCLCommand.headUnitReady.slotIndex:
+            mark("车机就绪 0x8001")
             sendHandshakeSequence()
         case WCLCommand.deviceInfoAck.slotIndex:
             onLog?("有线 CarLife：车机已接受设备信息")
@@ -1168,6 +1224,7 @@ final class WiredCarLifeOutput {
             // 却把 streaming 完全挂在 0x8052 上，车机若不发 0x8052 就一帧都出不去。
             waitingForKeyframe = true
             streaming = true
+            mark("版本协商 0x8009 → 可推流")
             redeclareAudio()
             onLog?("有线 CarLife：车机握手完成，等待 CarPlay 开始推流后再确认")
             delegate?.wiredCarLifeRequiresKeyframe("有线 CarLife 等待 CarPlay 推流")
