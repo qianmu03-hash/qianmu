@@ -349,6 +349,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let bluetoothSetupSwitch = UISwitch()
     private var needsNetworkDetails: Bool { modeControl.selectedSegmentIndex != 0 || bluetoothSetupSwitch.isOn }
     private let startButton = UIButton(type: .system)
+    private let heroCaptionLabel = UILabel()
+    private var heroCaptionDot: UIView?
     private let heading = UILabel()
     private let explanation = UILabel()
     private let statusLabel = UILabel()
@@ -826,6 +828,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         title = "QianMu"
         navigationItem.largeTitleDisplayMode = .never
         view.backgroundColor = QianMuTheme.background
+        installHomeBackdrop()
         QianMuTheme.installBackdrop(in: view)
         navigationItem.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "gearshape.fill"), style: .plain, target: self, action: #selector(toggleSettings))
         navigationItem.rightBarButtonItem?.accessibilityLabel = CWL("设置")
@@ -1725,9 +1728,31 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             startButton.trailingAnchor.constraint(equalTo: orb.trailingAnchor, constant: -18),
             startButton.centerYAnchor.constraint(equalTo: orb.centerYAnchor)
         ])
-        let orbHolder = UIStackView(arrangedSubviews: [orb])
+
+        heroCaptionLabel.text = Self.heroCaption(running: running)
+        heroCaptionLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        heroCaptionLabel.textColor = QianMuTheme.textPrimary
+        heroCaptionLabel.textAlignment = .center
+
+        let captionDot = UIView()
+        captionDot.backgroundColor = QianMuFollow.green
+        captionDot.layer.cornerRadius = 3.5
+        captionDot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            captionDot.widthAnchor.constraint(equalToConstant: 7),
+            captionDot.heightAnchor.constraint(equalToConstant: 7)
+        ])
+        heroCaptionDot = captionDot
+
+        let captionRow = UIStackView(arrangedSubviews: [captionDot, heroCaptionLabel])
+        captionRow.axis = .horizontal
+        captionRow.alignment = .center
+        captionRow.spacing = 8
+
+        let orbHolder = UIStackView(arrangedSubviews: [captionRow, orb])
         orbHolder.axis = .vertical
         orbHolder.alignment = .center
+        orbHolder.spacing = 12
         orbHolder.isLayoutMarginsRelativeArrangement = true
         orbHolder.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 10, leading: 0, bottom: 10, trailing: 0)
         heroStack.addArrangedSubview(orbHolder)
@@ -1772,6 +1797,28 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private var didAttemptFirstLaunchFollow = false
+
+    /// 主页背景：白色型格氛围照，压在最底层
+    private func installHomeBackdrop() {
+        let backdrop = QianMuHomeBackdrop()
+        backdrop.translatesAutoresizingMaskIntoConstraints = false
+        view.insertSubview(backdrop, at: 0)
+        NSLayoutConstraint.activate([
+            backdrop.topAnchor.constraint(equalTo: view.topAnchor),
+            backdrop.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            backdrop.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            backdrop.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+    }
+
+    private static func heroCaption(running: Bool) -> String {
+        running ? CWL("型格 · 投屏中") : CWL("型格 · 已就绪")
+    }
+
+    private func refreshHeroCaption() {
+        heroCaptionLabel.text = Self.heroCaption(running: running)
+        heroCaptionDot?.backgroundColor = running ? QianMuTheme.accentSoft : QianMuFollow.green
+    }
 
     /// 首次进入主页时弹一次公众号引导；启动期若有其他弹窗则等待，本进程只尝试一轮
     private func presentFirstLaunchFollowIfNeeded() {
@@ -2901,6 +2948,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         startButton.configuration?.image = UIImage(systemName: "play.fill")
         startButton.setTitle(remote ? CWL("连接到 iPad") : local ? CWL("启动本机 CarPlay") : CWL("启动 CarPlay 接收屏"), for: .normal)
         statusLabel.text = identity == nil ? CWL("需要导入 MFi 身份") : remote ? CWL("请选择接收端") : CWL("准备就绪")
+        refreshHeroCaption()
         refreshCurrentNetwork(requestPermission: false)
     }
     private func setEditing(_ value: Bool) {

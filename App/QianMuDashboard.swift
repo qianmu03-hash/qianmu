@@ -1,5 +1,64 @@
 import UIKit
 
+/// 主页背景：白色型格实车氛围照 + 千慕蓝色调遮罩。
+/// 图片只负责氛围，可读性和色调统一都交给上层的渐变遮罩，
+/// 所以以后换背景图只要替换 Support/home-hero.jpg，不用改任何颜色。
+final class QianMuHomeBackdrop: UIView {
+
+    static let imageName = "home-hero"
+
+    private let imageView = UIImageView()
+    private let scrimLayer = CAGradientLayer()
+    private let tintLayer = CAGradientLayer()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        clipsToBounds = true
+        backgroundColor = QianMuTheme.backgroundDeep
+
+        imageView.image = UIImage(named: QianMuHomeBackdrop.imageName)
+        imageView.contentMode = .scaleAspectFill
+        imageView.clipsToBounds = true
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(imageView)
+
+        // 上下压暗：顶部给标题留干净的深蓝，底部让 dock 与横条不抢图
+        scrimLayer.colors = [
+            QianMuTheme.backgroundDeep.withAlphaComponent(0.94).cgColor,
+            QianMuTheme.backgroundTop.withAlphaComponent(0.52).cgColor,
+            QianMuTheme.background.withAlphaComponent(0.26).cgColor,
+            QianMuTheme.backgroundDeep.withAlphaComponent(0.90).cgColor
+        ]
+        scrimLayer.locations = [0, 0.26, 0.54, 1]
+        layer.addSublayer(scrimLayer)
+
+        // 色调适配：把车灯与环境光收进千慕蓝，避免原图偏灰偏冷
+        tintLayer.colors = [
+            QianMuTheme.accent.withAlphaComponent(0.10).cgColor,
+            UIColor.clear.cgColor,
+            QianMuTheme.accentSoft.withAlphaComponent(0.07).cgColor
+        ]
+        tintLayer.locations = [0, 0.48, 1]
+        layer.addSublayer(tintLayer)
+
+        NSLayoutConstraint.activate([
+            imageView.topAnchor.constraint(equalTo: topAnchor),
+            imageView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            imageView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            imageView.trailingAnchor.constraint(equalTo: trailingAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        scrimLayer.frame = bounds
+        tintLayer.frame = bounds
+    }
+}
+
 /// 主页仪表台用的球形容器：外层渐变球 + 呼吸光环，内部可放任意控件（这里是启动按钮）
 final class QianMuOrbView: UIView {
 

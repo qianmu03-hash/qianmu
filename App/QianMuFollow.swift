@@ -4,12 +4,39 @@ import UIKit
 enum QianMuFollow {
     static let accountName = "粤型社"
     static let firstLaunchKey = "QianMu.didShowMPFollow.v1"
+    /// 公众号文章：在微信里打开后可直接点文章顶部的公众号卡片关注，比复制名称少一步
+    static let articleURL = URL(string: "https://mp.weixin.qq.com/s/L3souhQhH6Vd6wBBiHqabQ")!
     static let green = UIColor(red: 0.027, green: 0.757, blue: 0.376, alpha: 1) // #07C160
     static let card = UIColor(red: 0.055, green: 0.13, blue: 0.22, alpha: 0.92)
     static let stroke = UIColor(red: 0.118, green: 0.271, blue: 0.439, alpha: 0.9)
 
     static var qrImage: UIImage? {
         UIImage(named: "qr-yxs") ?? UIImage(named: "qr-yxs.png")
+    }
+
+    /// 优先用微信打开文章（公众号卡片只在微信内置浏览器里出现）
+    static func openArticle(from controller: UIViewController) {
+        let url = articleURL
+        let wechat = URL(string: "weixin://")!
+        if UIApplication.shared.canOpenURL(wechat) {
+            UIApplication.shared.open(url, options: [:]) { ok in
+                guard !ok else { return }
+                UIApplication.shared.open(url)
+            }
+            return
+        }
+        UIApplication.shared.open(url) { ok in
+            guard !ok else { return }
+            let alert = UIAlertController(
+                title: "没能打开文章",
+                message: "可复制链接到微信里打开：\(url.absoluteString)",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "复制链接", style: .default) { _ in
+                UIPasteboard.general.string = url.absoluteString
+            })
+            alert.addAction(UIAlertAction(title: "好", style: .cancel))
+            controller.present(alert, animated: true)
+        }
     }
 }
 
@@ -155,15 +182,25 @@ final class QianMuFollowViewController: UIViewController {
         qrHint.textAlignment = .center
         qrHint.numberOfLines = 0
 
+        let articleButton = UIButton(type: .system)
+        var articleConfig = UIButton.Configuration.filled()
+        articleConfig.title = "打开文章 · 关注粤型社"
+        articleConfig.image = UIImage(systemName: "link")
+        articleConfig.imagePadding = 8
+        articleConfig.baseBackgroundColor = QianMuFollow.green
+        articleConfig.baseForegroundColor = .white
+        articleConfig.cornerStyle = .large
+        articleConfig.contentInsets = NSDirectionalEdgeInsets(top: 15, leading: 18, bottom: 15, trailing: 18)
+        articleButton.configuration = articleConfig
+        articleButton.addTarget(self, action: #selector(openArticle), for: .touchUpInside)
+
         let copyButton = UIButton(type: .system)
-        var copyConfig = UIButton.Configuration.filled()
+        var copyConfig = UIButton.Configuration.tinted()
         copyConfig.title = "复制公众号名称「粤型社」"
         copyConfig.image = UIImage(systemName: "doc.on.doc")
         copyConfig.imagePadding = 8
-        copyConfig.baseBackgroundColor = QianMuFollow.green
-        copyConfig.baseForegroundColor = .white
+        copyConfig.baseForegroundColor = UIColor(red: 0.8, green: 0.88, blue: 1, alpha: 1)
         copyConfig.cornerStyle = .large
-        copyConfig.contentInsets = NSDirectionalEdgeInsets(top: 15, leading: 18, bottom: 15, trailing: 18)
         copyButton.configuration = copyConfig
         copyButton.addTarget(self, action: #selector(copyName), for: .touchUpInside)
 
@@ -183,7 +220,7 @@ final class QianMuFollowViewController: UIViewController {
         laterButton.setTitleColor(UIColor(white: 1, alpha: 0.45), for: .normal)
         laterButton.addTarget(self, action: #selector(close), for: .touchUpInside)
 
-        let stack = UIStackView(arrangedSubviews: [iconWrap, title, subtitle, qrView, qrHint, copyButton, saveButton, laterButton])
+        let stack = UIStackView(arrangedSubviews: [iconWrap, title, subtitle, articleButton, qrView, qrHint, copyButton, saveButton, laterButton])
         stack.axis = .vertical
         stack.alignment = .center
         stack.spacing = 14
@@ -213,6 +250,8 @@ final class QianMuFollowViewController: UIViewController {
             qrView.widthAnchor.constraint(equalToConstant: 196),
             qrView.heightAnchor.constraint(equalToConstant: 196),
 
+            articleButton.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
+            articleButton.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
             copyButton.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
             copyButton.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
             saveButton.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
@@ -222,6 +261,10 @@ final class QianMuFollowViewController: UIViewController {
 
     @objc private func close() {
         dismiss(animated: true)
+    }
+
+    @objc private func openArticle() {
+        QianMuFollow.openArticle(from: self)
     }
 
     @objc private func copyName() {
