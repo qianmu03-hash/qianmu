@@ -435,10 +435,10 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     private var discoveryRetry: DispatchWorkItem?
     private var discoveryAttempts = 0
     private var shouldRun = false
-    private var onFrame: ((Data) -> Void)?
-    private var onState: ((State) -> Void)?
-    private var onLog: ((String) -> Void)?
-    private var onFailure: ((String) -> Void)?
+    var onFrame: ((Data) -> Void)?
+    var onState: ((State) -> Void)?
+    var onLog: ((String) -> Void)?
+    var onFailure: ((String) -> Void)?
 
     /// 当前状态，[确认] state 是 String enum（closed/waitingForAccessory/opening/open）。
     private(set) var state: State = .closed {
@@ -1134,7 +1134,7 @@ final class WiredCarLifeAudioConverter {
         out.frameLength = inBuf.frameLength
         var error: NSError?
         var served = false
-        conv.convert(to: out, error: &error, withInputFrom: { [inBuf] in
+        conv.convert(to: out, error: &error, withInputFrom: { [inBuf] (_, _) in
             if served { return nil }
             served = true
             return inBuf

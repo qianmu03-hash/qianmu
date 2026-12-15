@@ -380,7 +380,6 @@ final class NativeReceiver {
             if configuration.wiredCarLifeEnabled {
                 // 有线 CarLife 优先：与无线互斥，走 EASession USB 直连。
                 self.wiredCarLife.onLog = { [weak self] in self?.log($0) }
-                self.wiredCarLife.onState = { [weak self] in self?.onWiredCarLifeState?($0) }
                 self.wiredCarLife.delegate = self
                 self.wiredCarLife.start(log: { [weak self] in self?.log($0) })
             } else if configuration.carLifeEnabled {
