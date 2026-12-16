@@ -309,17 +309,31 @@ struct WCLMicFrame {
 // MARK: - 大端读写
 
 enum BE {
+    /// 按「相对偏移」安全切片。
+    ///
+    /// 关键：`Data.subdata(in:)` 用的是**绝对下标**。如果传进来的是 Data 的 Slice
+    /// （startIndex != 0），`subdata(in: 0..<2)` 会越界并直接 fatalError（SIGTRAP），
+    /// 实车日志里就是这个崩溃（com.Jan.Crelay.wiredcarlife.transport）。
+    /// 这里统一把 offset 归一到 `d.startIndex` 上，并夹住上界。
+    static func slice(_ d: Data, _ offset: Int, _ length: Int) -> Data? {
+        guard offset >= 0, length >= 0, d.count >= offset + length else { return nil }
+        let lo = d.startIndex + offset
+        let hi = lo + length
+        guard lo <= hi, hi <= d.endIndex else { return nil }
+        return d.subdata(in: lo..<hi)
+    }
+
     static func u16(_ d: Data, _ offset: Int) -> UInt16? {
-        guard d.count >= offset + 2 else { return nil }
-        return d.subdata(in: offset..<offset+2).withUnsafeBytes { $0.load(as: UInt16.self).bigEndian }
+        guard let s = slice(d, offset, 2) else { return nil }
+        return s.withUnsafeBytes { $0.load(as: UInt16.self).bigEndian }
     }
     static func u32(_ d: Data, _ offset: Int) -> UInt32? {
-        guard d.count >= offset + 4 else { return nil }
-        return d.subdata(in: offset..<offset+4).withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
+        guard let s = slice(d, offset, 4) else { return nil }
+        return s.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
     }
     static func u64(_ d: Data, _ offset: Int) -> UInt64? {
-        guard d.count >= offset + 8 else { return nil }
-        return d.subdata(in: offset..<offset+8).withUnsafeBytes { $0.load(as: UInt64.self).bigEndian }
+        guard let s = slice(d, offset, 8) else { return nil }
+        return s.withUnsafeBytes { $0.load(as: UInt64.self).bigEndian }
     }
     static func putU16(_ v: UInt16) -> Data { Data([UInt8(v >> 8), UInt8(v & 0xFF)]) }
     static func putU32(_ v: UInt32) -> Data {
@@ -430,7 +444,7 @@ enum WCLCodec {
         let total = 8 + Int(len)
         guard buffer.count >= total else { return .needMore }
         let rawType = UInt8(truncatingIfNeeded: BE.u32(buffer, 0) ?? 0)
-        let payload = buffer.subdata(in: 8..<total)
+        guard let payload = BE.slice(buffer, 8, total - 8) else { return .stuck }
         buffer.removeFirst(total)
         return .frame(type: WCLFrameType(rawValue: rawType) ?? .unknown, payload: payload, consumed: total)
     }
@@ -444,8 +458,8 @@ enum WCLCodec {
         let ch = BE.u16(p, 2) ?? 0
         let sub = BE.u16(p, 4) ?? 0
         let cmd = BE.u16(p, 6) ?? 0
-        let end = min(Int(len) + 8, p.count)
-        let body = p.subdata(in: 8..<end)
+        let bodyLen = min(Int(len), max(p.count - 8, 0))
+        let body = BE.slice(p, 8, bodyLen) ?? Data()
         return WCLControlFrame(channel: ch, subtype: sub, command: cmd, payload: body)
     }
 
@@ -454,8 +468,8 @@ enum WCLCodec {
         guard p.count >= 0xC,
               let len = BE.u32(p, 0),
               let ch = BE.u16(p, 8), let flag = BE.u16(p, 10) else { return nil }
-        let end = min(Int(len) + 12, p.count)
-        let body = p.subdata(in: 12..<end)
+        let bodyLen = min(Int(len), max(p.count - 12, 0))
+        let body = BE.slice(p, 12, bodyLen) ?? Data()
         return WCLMediaFrame(channel: ch, flag: flag, data: body)
     }
 
@@ -465,8 +479,8 @@ enum WCLCodec {
               let len = BE.u32(p, 0),
               let ts = BE.u32(p, 4),
               let ch = BE.u16(p, 8), let flag = BE.u16(p, 10) else { return nil }
-        let end = min(Int(len) + 12, p.count)
-        let body = p.subdata(in: 12..<end)
+        let bodyLen = min(Int(len), max(p.count - 12, 0))
+        let body = BE.slice(p, 12, bodyLen) ?? Data()
         return WCLAudioFrame(channel: ch, flag: flag, timestamp: UInt64(ts), data: body)
     }
 
@@ -475,8 +489,8 @@ enum WCLCodec {
         guard p.count >= 8,
               let len = BE.u16(p, 0),
               let ch = BE.u16(p, 4), let cmd = BE.u16(p, 6) else { return nil }
-        let end = min(Int(len) + 8, p.count)
-        let body = p.subdata(in: 8..<end)
+        let bodyLen = min(Int(len), max(p.count - 8, 0))
+        let body = BE.slice(p, 8, bodyLen) ?? Data()
         return WCLInputFrame(channel: ch, command: cmd, payload: body)
     }
 
@@ -486,8 +500,8 @@ enum WCLCodec {
               let len = BE.u32(p, 0),
               let ts = BE.u32(p, 4),
               let ch = BE.u16(p, 8), let flag = BE.u16(p, 10) else { return nil }
-        let end = min(Int(len) + 12, p.count)
-        let body = p.subdata(in: 12..<end)
+        let bodyLen = min(Int(len), max(p.count - 12, 0))
+        let body = BE.slice(p, 12, bodyLen) ?? Data()
         return WCLMicFrame(timestamp: UInt64(ts), channel: ch, flag: flag, pcm: body)
     }
 }
@@ -1305,7 +1319,7 @@ final class WiredCarLifeOutput {
 
     private func handleFrame(_ framed: Data) {
         guard let tag = framed.first, let type = WCLFrameType(rawValue: tag) else { return }
-        let payload = framed.subdata(in: 1..<framed.count)
+        let payload = BE.slice(framed, 1, max(framed.count - 1, 0)) ?? Data()
         switch type {
         case .control: handleControl(payload)
         case .media:   handleMedia(payload)
