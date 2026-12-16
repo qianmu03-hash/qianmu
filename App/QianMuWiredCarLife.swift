@@ -705,8 +705,23 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     }
 
     private func tryOpenSession(_ acc: EAAccessory, protocols: [String], attempt: Int) {
+        // EASession 放到主线程创建。1.7.7 的 FUN_1001bc750 也是从自己的队列调，
+        // 但 EAAccessory/EASession 在实际行为上更依赖主线程（配件对象由主线程的
+        // EAAccessoryManager 维护）。先在主线程试，不行再回队列试一次。
+        let attemptMain = { [weak self] in
+            self?.tryOpenOnCurrentThread(acc, protocols: protocols, attempt: attempt)
+        }
+        if Thread.isMainThread {
+            attemptMain()
+        } else {
+            DispatchQueue.main.async(execute: attemptMain)
+        }
+    }
+
+    private func tryOpenOnCurrentThread(_ acc: EAAccessory, protocols: [String], attempt: Int) {
         for proto in protocols {
-            if let s = EASession(accessory: acc, forProtocol: proto) {
+            if let s = EASession(accessory: acc, forProtocol: proto),
+               s.inputStream != nil, s.outputStream != nil {
                 if proto != WCL.vehicleProtocol {
                     onLog?("有线 CarLife：改用配件自报的协议「\(proto)」建立了 EASession")
                 }
