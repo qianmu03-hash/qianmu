@@ -558,8 +558,6 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     private(set) var skippedFrames = 0
     /// 已收帧计数，用于给逐帧日志限流。
     private var frameLogCount = 0
-    /// 车机发了几次 0x8001（用于判断它是不是在等我们的应答）。
-    private var headUnitReadyCount = 0
     private var registeredForNotifications = false
     private(set) var observers: [NSObjectProtocol] = []
     private var accessory: EAAccessory?
@@ -1116,6 +1114,8 @@ final class WiredCarLifeOutput {
     private(set) var report: [String] = []
 
     private let reportLock = NSLock()
+    /// 车机发了几次 0x8001（用于判断它是不是在等我们的应答）。
+    private var headUnitReadyCount = 0
     private func mark(_ text: String) {
         reportLock.lock()
         report.append(text)
