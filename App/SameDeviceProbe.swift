@@ -102,8 +102,16 @@ final class SameDeviceProbe {
         try send(AccessoryMessages.startSession(address: configuration.address, port: configuration.port,
             deviceID: configuration.deviceID, wifi: wifi))
     }
-    private func stage(_ message: String) { onLog?(message); onStage?(message) }
-    private func finish(_ message: String) { onLog?(message); stop(); onFinished?(message) }
+    // start() 现在跑在后台队列（见 ReceiverViewController），所以回调必须回主线程再碰 UI。
+    private func stage(_ message: String) {
+        onLog?(message)
+        DispatchQueue.main.async { [weak self] in self?.onStage?(message) }
+    }
+    private func finish(_ message: String) {
+        onLog?(message)
+        stop()
+        DispatchQueue.main.async { [weak self] in self?.onFinished?(message) }
+    }
     private func ack() throws {
         try transport.send(IAP2Packet(control: 0x40, sequence: sequence, acknowledgement: acknowledgement, session: 0).encoded())
     }
