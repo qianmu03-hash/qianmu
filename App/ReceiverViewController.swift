@@ -24,6 +24,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let bluetooth = BLEBootstrap()
     private let sameDevice = SameDeviceProbe()
     private let transportProbe = DirectAccessoryTransport()
+    /// CoreAccessories 的同步 XPC 专走这条队列，绝不允许在主线程上调 start/stop。
+    private let startProbeQueue = DispatchQueue(label: "com.Jan.Crelay.coreaccessories.xpc", qos: .userInitiated)
     private let controlBrowser = CarPlayControlBrowser()
     private let receiverBrowser = TDSCarKitReceiverBrowser()
     private let receiverPicker = UIButton(type: .system)
@@ -2459,19 +2461,26 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         transportProbeButton.isEnabled = false
         transportProbe.stop()
-        do {
-            let identifier = "QianMu-Transport-Probe-\(UUID().uuidString)"
-            try transportProbe.start(withIdentifier: identifier, transportType: 2)
-            statusLabel.text = CWL("本机传输能力可用")
-            log(CWL("CoreAccessories 已创建并发布 protocol-4 iAP2 endpoint"))
-            saveTransportProbeResult(CWL("success: CoreAccessories 已发布 protocol-4 iAP2 endpoint"))
-        } catch {
-            statusLabel.text = CWL("本机传输能力不可用")
-            log(CWL("CoreAccessories 传输测试失败：{1}", [String(describing: error.localizedDescription)]))
-            saveTransportProbeResult("failure: \(error.localizedDescription)")
+        // 同步 XPC 不能在主线程做，否则插着车机时会被看门狗杀。
+        startProbeQueue.async { [weak self] in
+            do {
+                let identifier = "QianMu-Transport-Probe-\(UUID().uuidString)"
+                try self?.transportProbe.start(withIdentifier: identifier, transportType: 2)
+                DispatchQueue.main.async {
+                    self?.statusLabel.text = CWL("本机传输能力可用")
+                    self?.log(CWL("CoreAccessories 已创建并发布 protocol-4 iAP2 endpoint"))
+                    self?.saveTransportProbeResult(CWL("success: CoreAccessories 已发布 protocol-4 iAP2 endpoint"))
+                    self?.transportProbeButton.isEnabled = true
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.statusLabel.text = CWL("本机传输能力不可用")
+                    self?.log(CWL("CoreAccessories 传输测试失败：{1}", [String(describing: error.localizedDescription)]))
+                    self?.saveTransportProbeResult("failure: \(error.localizedDescription)")
+                    self?.transportProbeButton.isEnabled = true
+                }
+            }
         }
-        transportProbe.stop()
-        transportProbeButton.isEnabled = true
     }
     private func saveTransportProbeResult(_ result: String) {
         guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
@@ -2651,7 +2660,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             UIApplication.shared.isIdleTimerDisabled = true
             startButton.setTitle(CWL("停止 iPad 连接"), for: .normal)
             log(CWL("正在请求把本机 CarPlay 投送到 {1}（{2}:{3}）", [String(describing: target.name), String(describing: target.address), String(describing: target.port)]))
-            sameDevice.start(configuration: config, identity: identity, expectsLocalControl: false)
+            // 关键：DirectAccessoryTransport.start 内部是**同步 XPC**（ACCTransportClient
+            // createConnectionWithType:），插着车机时会无限阻塞。放在主线程会直接触发
+            // 看门狗 0x8BADF00D 被杀（表现为「一点就闪退」）。必须丢后台。
+            startProbeQueue.async { [weak self] in
+                self?.sameDevice.start(configuration: config, identity: identity, expectsLocalControl: false)
+            }
             return
         }
         if modeControl.selectedSegmentIndex == 1 {
@@ -2712,7 +2726,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self.log("本机 CarPlay 启动计时：控制监听就绪，累计 \(elapsed) ms")
                 var live = config; live.port = port
                 self.controlBrowser.start()
-                self.sameDevice.start(configuration: live, identity: identity)
+                // 同上：同步 XPC 必须离开主线程。
+                self.startProbeQueue.async { [weak self] in
+                    self?.sameDevice.start(configuration: live, identity: identity)
+                }
             }
             prepareExternalOutput(configuration: config)
             let requestNinebotNavigation: (() -> Void)? = retriesNinebotNavigation && ninebotVehicle?.garage.selected != nil
