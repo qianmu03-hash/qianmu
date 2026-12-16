@@ -30,31 +30,40 @@ import MediaPlayer
 enum WCLAccessoryCenter {
     static let queue = DispatchQueue(label: "com.Jan.Crelay.ea-accessory")
 
-    /// 绝不能在这条队列上再调本枚举的方法（会自锁）。
+    /// EAAccessoryManager / EASession 全部在主线程访问。
+    ///
+    /// 之前放在后台串行队列上，实车表现是 `EASession(accessory:forProtocol:)` 一直返回 nil，
+    /// 而 1.7.7 在同样的车机上能连上。EAAccessory 对象由主线程的 EAAccessoryManager 维护，
+    /// 跨队列传递再拿去建 EASession 会拿到失效的对象。
+    /// 注意：真正会卡死主线程的是 CoreAccessories 的同步 XPC（DirectAccessoryTransport），
+    /// 那个已经单独走后台队列了，跟这里不是一回事。
     static func connectedAccessories(_ completion: @escaping ([EAAccessory]) -> Void) {
-        queue.async {
-            let list = EAAccessoryManager.shared().connectedAccessories
-            DispatchQueue.main.async { completion(list) }
+        let work: () -> Void = {
+            completion(EAAccessoryManager.shared().connectedAccessories)
         }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
 
     static func registerForLocalNotifications(_ completion: (() -> Void)? = nil) {
-        queue.async {
+        let work: () -> Void = {
             EAAccessoryManager.shared().registerForLocalNotifications()
-            if let completion { DispatchQueue.main.async(execute: completion) }
+            completion?()
         }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
 
     static func unregisterForLocalNotifications(_ completion: (() -> Void)? = nil) {
-        queue.async {
+        let work: () -> Void = {
             EAAccessoryManager.shared().unregisterForLocalNotifications()
-            if let completion { DispatchQueue.main.async(execute: completion) }
+            completion?()
         }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
 
-    /// 预热单例，避免第一次访问发生在 UI 初始化时。
+    /// 预热单例。
     static func warmUp() {
-        queue.async { _ = EAAccessoryManager.shared() }
+        let work: () -> Void = { _ = EAAccessoryManager.shared() }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
 }
 
@@ -725,7 +734,9 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
                 if proto != WCL.vehicleProtocol {
                     onLog?("有线 CarLife：改用配件自报的协议「\(proto)」建立了 EASession")
                 }
-                attach(s)
+                onLog?("有线 CarLife：EASession 创建成功（协议 \(proto)），正在挂流")
+                // 会话对象在主线程建好，挂流和 I/O 交回传输队列（和 1.7.7 一致）。
+                queue.async { [weak self] in self?.attach(s) }
                 return
             }
         }
