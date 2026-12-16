@@ -1058,7 +1058,8 @@ final class NativeReceiver {
 // MARK: - 有线 CarLife（逆向重建）委托
 extension NativeReceiver: WiredCarLifeOutputDelegate {
     func wiredCarLifeDidUpdateState(_ message: String) {
-        onWiredCarLifeState?(message)
+        // 这条回调来自传输队列（流事件），直接更新 UILabel 会崩溃/卡死，必须回主线程。
+        DispatchQueue.main.async { [weak self] in self?.onWiredCarLifeState?(message) }
     }
     func wiredCarLifeDidReceiveFrame(type: WCLFrameType, payload: Data) { /* 车机→手机帧已在内部处理 */ }
     func wiredCarLifeRequiresKeyframe(_ reason: String) {
