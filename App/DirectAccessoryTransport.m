@@ -90,15 +90,23 @@ static BOOL HasMethod(id object, NSString *name, NSUInteger arguments) {
 }
 - (void)stop {
     self.generation = nil;
-    @try {
-        if (self.endpoint && HasMethod(self.client, @"destroyEndpointWithUUID:", 1))
-            ((void (*)(id, SEL, id))objc_msgSend)(self.client, NSSelectorFromString(@"destroyEndpointWithUUID:"), self.endpoint);
-    } @catch (NSException *exception) { /* Continue cleaning up the connection. */ }
-    @try {
-        if (self.connection && HasMethod(self.client, @"destroyConnectionWithUUID:", 1))
-            ((void (*)(id, SEL, id))objc_msgSend)(self.client, NSSelectorFromString(@"destroyConnectionWithUUID:"), self.connection);
-    } @catch (NSException *exception) { /* State is cleared even when the OS refuses cleanup. */ }
+    // destroyEndpoint / destroyConnection 也是同步 XPC，同样会卡死调用线程。
+    // 清理由后台串行队列做，状态立刻置空，调用方不必等。
+    NSString *endpoint = self.endpoint;
+    NSString *connection = self.connection;
+    id client = self.client;
     self.endpoint = nil; self.connection = nil; self.client = nil;
+    if (!endpoint && !connection) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @try {
+            if (endpoint && client && HasMethod(client, @"destroyEndpointWithUUID:", 1))
+                ((void (*)(id, SEL, id))objc_msgSend)(client, NSSelectorFromString(@"destroyEndpointWithUUID:"), endpoint);
+        } @catch (NSException *exception) { /* Continue cleaning up the connection. */ }
+        @try {
+            if (connection && client && HasMethod(client, @"destroyConnectionWithUUID:", 1))
+                ((void (*)(id, SEL, id))objc_msgSend)(client, NSSelectorFromString(@"destroyConnectionWithUUID:"), connection);
+        } @catch (NSException *exception) { /* State is cleared even when the OS refuses cleanup. */ }
+    });
 }
 - (void)dealloc { [self stop]; }
 @end
