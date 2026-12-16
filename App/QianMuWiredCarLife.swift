@@ -348,48 +348,59 @@ enum WCLCodec {
 
     // ---- 各类型内部帧 -------------------------------------------------------
 
-    /// control 内部帧: ch(u16) sub(u16) cmd(u16) len?(u16) payload
-    /// [待实车校准] 4 个 16 位字段的精确语义；字段宽度与数量 [确认]（编码器追加 8 字节头）。
+    // 内部帧头布局全部按 1.7.7 解析器逐字段还原（见下方各函数的证据行号）。
+    //
+    // control / input：8 字节头 = [len:u16][a:u16][b:u16][cmd:u16]
+    //   证据：FUN_1001b9f60 取 8 字节，字段在 +0/+2/+4/+6，全部 bswap16；
+    //         返回值打包为 field@6 << 32 | field@4 << 16 | field@2，
+    //         而分发器用 `param >> 32` 取命令码 → **命令在 offset 6**。
+    //   实车验证（2026-12-16 日志）：payload = 00 04 | 20 b4 | 00 01 | 80 01 | 08 02 10 00
+    //         → len=4, 命令=0x8001(headUnitReady) 在 offset 6，payload=08 02 10 00。
+    //   旧实现把命令读在 offset 4，所以永远匹配不上，握手从没开始。
+
     static func encodeControl(_ f: WCLControlFrame) -> Data {
         var d = Data()
+        d.append(BE.putU16(UInt16(min(f.payload.count, 0xFFFF))))
         d.append(BE.putU16(f.channel))
         d.append(BE.putU16(f.subtype))
         d.append(BE.putU16(f.command))
-        d.append(BE.putU16(UInt16(min(f.payload.count, 0xFFFF))))
         d.append(f.payload)
         return d
     }
 
-    /// media 内部帧: ch(u16) flag(u16) ts(u32) ... data
-    /// [确认] 编码器 FUN_1001b8538 头部含 2 个 u32 与 2 个 u16（共 12 字节）。
+    /// media 内部帧：12 字节头 = [len:u32][保留:u32=0][channel:u16][flag:u16]
+    /// 证据：FUN_1001ba3a0 取 12 字节，bswap32(+0)=长度，bswap16(+8)、bswap16(+10)；
+    ///       编码器 FUN_1001b8538 依次追加 BE32(len) / 00 00 / 00 00 / BE16 / BE16。
     static func encodeMedia(_ f: WCLMediaFrame, timestamp: UInt32 = 0) -> Data {
         var d = Data()
+        d.append(BE.putU32(UInt32(min(f.data.count, 0xFFFF_FFFF))))
+        d.append(BE.putU32(0))
         d.append(BE.putU16(f.channel))
         d.append(BE.putU16(f.flag))
-        d.append(BE.putU32(timestamp))
         d.append(f.data)
         return d
     }
 
-    /// audio 内部帧: ch(u16) flag(u16) ts(u64) data
-    /// [确认] 编码器 FUN_1001b873c 与 FUN_1001b90f4 的 put(1,48000)/put(2,2)/put(3,0x10)。
+    /// audio 内部帧：12 字节头 = [len:u32][ts:u32][channel:u16][flag:u16]
+    /// 证据：FUN_1001ba7bc 取 12 字节，bswap32(+0)=长度，bswap32(+4)，bswap16(+8)，bswap16(+10)。
     static func encodeAudio(_ f: WCLAudioFrame) -> Data {
         var d = Data()
+        d.append(BE.putU32(UInt32(min(f.data.count, 0xFFFF_FFFF))))
+        d.append(BE.putU32(UInt32(truncatingIfNeeded: f.timestamp)))
         d.append(BE.putU16(f.channel))
         d.append(BE.putU16(f.flag))
-        d.append(BE.putU64(f.timestamp))
         d.append(f.data)
         return d
     }
 
-    /// input 内部帧: ch(u16) cmd(u16) 0x0600(u16) len(u16) payload
-    /// [确认] 编码器 FUN_1001b8920 中出现字面量 0x0600，且总长 8 字节头。
+    /// input 内部帧：8 字节头 = [len:u16][a:u16][channel:u16][command:u16]
+    /// 证据：FUN_1001bac0c 取 8 字节，bswap16(+2) 与 bswap16(+6)。
     static func encodeInput(_ f: WCLInputFrame) -> Data {
         var d = Data()
+        d.append(BE.putU16(UInt16(min(f.payload.count, 0xFFFF))))
+        d.append(BE.putU16(0))
         d.append(BE.putU16(f.channel))
         d.append(BE.putU16(f.command))
-        d.append(BE.putU16(0x0600))
-        d.append(BE.putU16(UInt16(min(f.payload.count, 0xFFFF))))
         d.append(f.payload)
         return d
     }
@@ -426,43 +437,58 @@ enum WCLCodec {
 
     /// 解析 control 内部帧。[确认] 最小 7 字节、读 +2/+4/+6 的 u16。
     static func decodeControl(_ p: Data) -> WCLControlFrame? {
-        guard p.count >= 7,
-              let ch = BE.u16(p, 0), let sub = BE.u16(p, 2),
-              let cmd = BE.u16(p, 4) else { return nil }
-        let body = p.count > 8 ? p.subdata(in: 8..<p.count) : Data()
+        // [确认] 头 8 字节：len@0、a@2、b@4、cmd@6（全 BE）；payload 从 @8 起。
+        // 实车日志验证：000420b400018001 08021000 → len=4、cmd=0x8001。
+        guard p.count >= 8 else { return nil }
+        let len = BE.u16(p, 0) ?? 0
+        let ch = BE.u16(p, 2) ?? 0
+        let sub = BE.u16(p, 4) ?? 0
+        let cmd = BE.u16(p, 6) ?? 0
+        let end = min(Int(len) + 8, p.count)
+        let body = p.subdata(in: 8..<end)
         return WCLControlFrame(channel: ch, subtype: sub, command: cmd, payload: body)
     }
 
-    /// 解析 media 内部帧。[确认] 最小 0xB 字节、读 u32@0、u16@8/+10。
+    /// 解析 media 内部帧。[确认] 头 12 字节：len@0(u32)、保留@4、channel@8、flag@10。
     static func decodeMedia(_ p: Data) -> WCLMediaFrame? {
-        guard p.count >= 0xB,
-              let ch = BE.u16(p, 0), let flag = BE.u16(p, 2) else { return nil }
-        let body = p.subdata(in: 11..<p.count)
+        guard p.count >= 0xC,
+              let len = BE.u32(p, 0),
+              let ch = BE.u16(p, 8), let flag = BE.u16(p, 10) else { return nil }
+        let end = min(Int(len) + 12, p.count)
+        let body = p.subdata(in: 12..<end)
         return WCLMediaFrame(channel: ch, flag: flag, data: body)
     }
 
-    /// 解析 audio 内部帧。[确认] 最小 0xB 字节、读 u32@4、u16@8/+10。
+    /// 解析 audio 内部帧。[确认] 头 12 字节：len@0(u32)、ts@4(u32)、channel@8、flag@10。
     static func decodeAudio(_ p: Data) -> WCLAudioFrame? {
-        guard p.count >= 0xB,
-              let ch = BE.u16(p, 0), let flag = BE.u16(p, 2), let ts = BE.u64(p, 4) else { return nil }
-        let body = p.subdata(in: 11..<p.count)
-        return WCLAudioFrame(channel: ch, flag: flag, timestamp: ts, data: body)
+        guard p.count >= 0xC,
+              let len = BE.u32(p, 0),
+              let ts = BE.u32(p, 4),
+              let ch = BE.u16(p, 8), let flag = BE.u16(p, 10) else { return nil }
+        let end = min(Int(len) + 12, p.count)
+        let body = p.subdata(in: 12..<end)
+        return WCLAudioFrame(channel: ch, flag: flag, timestamp: UInt64(ts), data: body)
     }
 
-    /// 解析 input 内部帧。[确认] 最小 7 字节。
+    /// 解析 input 内部帧。[确认] 头 8 字节：len@0、a@2、channel@4、command@6。
     static func decodeInput(_ p: Data) -> WCLInputFrame? {
-        guard p.count >= 7,
-              let ch = BE.u16(p, 0), let cmd = BE.u16(p, 2) else { return nil }
-        let body = p.count > 8 ? p.subdata(in: 8..<p.count) : Data()
+        guard p.count >= 8,
+              let len = BE.u16(p, 0),
+              let ch = BE.u16(p, 4), let cmd = BE.u16(p, 6) else { return nil }
+        let end = min(Int(len) + 8, p.count)
+        let body = p.subdata(in: 8..<end)
         return WCLInputFrame(channel: ch, command: cmd, payload: body)
     }
 
-    /// 解析 mic 内部帧。[确认] 最小 0xC 字节、读 u32@0、u32@4、u16@8、u16@10。
+    /// 解析 mic 内部帧。[确认] 头 12 字节：len@0(u32)、ts@4、channel@8、flag@10。
     static func decodeMic(_ p: Data) -> WCLMicFrame? {
         guard p.count >= 0xC,
-              let ts = BE.u64(p, 0), let ch = BE.u16(p, 8), let flag = BE.u16(p, 10) else { return nil }
-        let body = p.subdata(in: 12..<p.count)
-        return WCLMicFrame(timestamp: ts, channel: ch, flag: flag, pcm: body)
+              let len = BE.u32(p, 0),
+              let ts = BE.u32(p, 4),
+              let ch = BE.u16(p, 8), let flag = BE.u16(p, 10) else { return nil }
+        let end = min(Int(len) + 12, p.count)
+        let body = p.subdata(in: 12..<end)
+        return WCLMicFrame(timestamp: UInt64(ts), channel: ch, flag: flag, pcm: body)
     }
 }
 
@@ -647,6 +673,12 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     ///   "EASession 创建失败，请确认 Info.plist 已声明 {1}"
     ///   "EASession 没有可用的输入/输出流" / "EASession 缺少数据流"
     private func openSession(with acc: EAAccessory) {
+        // 插线瞬间会有多个观察者同时触发，重复 open 同一个配件会拿到多个 EASession
+        // 并重复调度流（实车日志里出现过 3 次 openCompleted）——轻则事件错乱，重则崩溃。
+        if session != nil, input != nil, output != nil {
+            onLog?("有线 CarLife：会话已在，跳过重复打开")
+            return
+        }
         guard let s = EASession(accessory: acc, forProtocol: WCL.vehicleProtocol) else {
             onFailure?("无法创建 EASession")
             onLog?("EASession 创建失败，请确认 Info.plist 已声明 \(WCL.vehicleProtocol)")
@@ -1004,14 +1036,19 @@ final class WiredCarLifeOutput {
     /// 链路自检摘要：把「卡在哪一步」直接显示在设置页，省掉猜。
     private(set) var report: [String] = []
 
+    private let reportLock = NSLock()
     private func mark(_ text: String) {
+        reportLock.lock()
         report.append(text)
         if report.count > 12 { report.removeFirst(report.count - 12) }
+        reportLock.unlock()
     }
 
     func wiredDiagnosticText() -> String {
-        if report.isEmpty { return "未启动" }
-        return report.joined(separator: " / ")
+        reportLock.lock()
+        let text = report.isEmpty ? "未启动" : report.joined(separator: " / ")
+        reportLock.unlock()
+        return text
     }
 
     /// 是否正在推流。[确认] streaming 字段。
@@ -1253,8 +1290,18 @@ final class WiredCarLifeOutput {
             onLog?("有线 CarLife：控制帧长度不足（\(p.count) 字节）")
             return
         }
-        guard let cmd = WCLCommand(rawValue: f.command) else {
-            // 三个候选字段全打出来，便于实车确定字段顺序。
+        var cmd = WCLCommand(rawValue: f.command)
+        // 兜底：如果 offset 6 不是已知命令码，依次试 offset 4 / 2（不同固件版本字段顺序可能不同）。
+        if cmd == nil, p.count >= 8 {
+            for off in [4, 2, 0] {
+                if let alt = WCLCommand(rawValue: BE.u16(p, off) ?? 0) {
+                    cmd = alt
+                    onLog?("有线 CarLife：命令码改从 offset \(off) 命中 0x\(String(alt.rawValue, radix:16))")
+                    break
+                }
+            }
+        }
+        guard let cmd else {
             let c0 = BE.u16(p, 0) ?? 0
             let c2 = BE.u16(p, 2) ?? 0
             let c4 = p.count >= 6 ? BE.u16(p, 4) ?? 0 : 0
