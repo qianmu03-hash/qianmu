@@ -592,8 +592,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let carLifeAddressField = UITextField()
     private let carLifeStatus = StatusLabel()
     private func updateCarLifeStatus(_ message: String) {
-        carLifeStatus.text = message
-        carLifeCardStatus.text = message
+        // 调用方可能在任意队列（有线 CarLife 的流事件在传输队列），统一回主线程再碰 UIKit。
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.carLifeStatus.text = message
+            self.carLifeCardStatus.text = message
+        }
     }
     struct DisplayPlan: Equatable {
         var width: Int; var height: Int; var fps: Int; var codec: VideoCodec; var iconWidthMM: Int
