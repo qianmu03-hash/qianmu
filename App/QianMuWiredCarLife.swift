@@ -558,6 +558,8 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     private(set) var skippedFrames = 0
     /// 已收帧计数，用于给逐帧日志限流。
     private var frameLogCount = 0
+    /// 车机发了几次 0x8001（用于判断它是不是在等我们的应答）。
+    private var headUnitReadyCount = 0
     private var registeredForNotifications = false
     private(set) var observers: [NSObjectProtocol] = []
     private var accessory: EAAccessory?
@@ -685,7 +687,13 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
         queue.asyncAfter(deadline: .now() + 1.0, execute: discoveryRetry!)
     }
 
-    private func handleConnectNotification() { pollForAccessory() }
+    private func handleConnectNotification() {
+        // 重新插上时把「已放弃」的状态清掉，否则车机重连后我们永远不再轮询。
+        accessoryPollAttempts = 0
+        discoveryAttempts = 0
+        shouldPollForAccessory = true
+        pollForAccessory()
+    }
 
     private func handleDisconnectNotification() {
         onLog?("USB 车机已断开")
@@ -1384,6 +1392,8 @@ final class WiredCarLifeOutput {
         switch cmd.slotIndex {
         case WCLCommand.headUnitReady.slotIndex:
             mark("车机就绪 0x8001")
+            onLog?("有线 CarLife：收到车机就绪 0x8001（第 \(headUnitReadyCount + 1) 次），发送握手序列")
+            headUnitReadyCount += 1
             sendHandshakeSequence()
         case WCLCommand.deviceInfoAck.slotIndex:
             onLog?("有线 CarLife：车机已接受设备信息")
@@ -1560,6 +1570,9 @@ final class WiredCarLifeOutput {
                                                            subtype: subtype,
                                                            command: cmd.rawValue,
                                                            payload: payload))
+        // 发送侧也要留痕：车机反复重发 0x8001 时，必须能确认我们到底回了什么。
+        onLog?("有线 CarLife：→ 发送 0x\(String(cmd.rawValue, radix: 16)) len=\(payload.count) " +
+               payload.prefix(20).map { String(format: "%02x", $0) }.joined())
         transport.send(WCLCodec.encode(inner, type: .control))
     }
 
