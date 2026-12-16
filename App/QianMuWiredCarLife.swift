@@ -634,6 +634,9 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
             accessoryPollAttempts = 0
             discoveryAttempts = 0
             accessory = acc
+            // 把配件自报的信息全部落日志：EASession 建不起来时这是唯一线索。
+            onLog?("有线 CarLife：配件「\(acc.name)」已连接=\(acc.isConnected) 协议=\(acc.protocolStrings) " +
+                   "型号=\(acc.modelNumber) 固件=\(acc.firmwareRevision)")
             openSession(with: acc)
             return
         }
@@ -679,12 +682,40 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
             onLog?("有线 CarLife：会话已在，跳过重复打开")
             return
         }
-        guard let s = EASession(accessory: acc, forProtocol: WCL.vehicleProtocol) else {
-            onFailure?("无法创建 EASession")
-            onLog?("EASession 创建失败，请确认 Info.plist 已声明 \(WCL.vehicleProtocol)")
-            scheduleDiscoveryRetry()
+        // EASession 在配件刚枚举出来、认证还没走完时会返回 nil，属于时序问题；
+        // 而且不同固件自报的协议串可能不是我们写死的那一个。这里两条都兜住：
+        //   1. 用配件自己声明的每一个协议串都试一遍
+        //   2. 失败后隔 0.5 秒重试，最多 5 次
+        let candidates = acc.protocolStrings.isEmpty ? [WCL.vehicleProtocol] : acc.protocolStrings
+        tryOpenSession(acc, protocols: candidates, attempt: 0)
+    }
+
+    private func tryOpenSession(_ acc: EAAccessory, protocols: [String], attempt: Int) {
+        for proto in protocols {
+            if let s = EASession(accessory: acc, forProtocol: proto) {
+                if proto != WCL.vehicleProtocol {
+                    onLog?("有线 CarLife：改用配件自报的协议「\(proto)」建立了 EASession")
+                }
+                attach(s)
+                return
+            }
+        }
+        if attempt < 4 {
+            onLog?("有线 CarLife：EASession 创建失败（第 \(attempt + 1) 次），" +
+                   "已连接=\(acc.isConnected)，协议=\(protocols)，0.5 秒后重试")
+            queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.tryOpenSession(acc, protocols: protocols, attempt: attempt + 1)
+            }
             return
         }
+        onFailure?("无法创建 EASession")
+        onLog?("EASession 创建失败：配件已连接=\(acc.isConnected)，已试协议=\(protocols)。" +
+               "请确认 Info.plist 声明了 \(WCL.vehicleProtocol)，且车机已授权本次连接。")
+        scheduleDiscoveryRetry()
+    }
+
+    /// 拿到 EASession 后把流接上并打开。
+    private func attach(_ s: EASession) {
         guard let inp = s.inputStream, let out = s.outputStream else {
             onFailure?("EASession 没有可用的输入/输出流")
             return
