@@ -708,8 +708,8 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
         // EASession 放到主线程创建。1.7.7 的 FUN_1001bc750 也是从自己的队列调，
         // 但 EAAccessory/EASession 在实际行为上更依赖主线程（配件对象由主线程的
         // EAAccessoryManager 维护）。先在主线程试，不行再回队列试一次。
-        let attemptMain = { [weak self] in
-            self?.tryOpenOnCurrentThread(acc, protocols: protocols, attempt: attempt)
+        let attemptMain: () -> Void = { [weak self] in
+            _ = self?.tryOpenOnCurrentThread(acc, protocols: protocols, attempt: attempt)
         }
         if Thread.isMainThread {
             attemptMain()
