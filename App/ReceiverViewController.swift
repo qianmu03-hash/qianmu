@@ -26,6 +26,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let transportProbe = DirectAccessoryTransport()
     /// CoreAccessories 的同步 XPC 专走这条队列，绝不允许在主线程上调 start/stop。
     private let startProbeQueue = DispatchQueue(label: "com.Jan.Crelay.coreaccessories.xpc", qos: .userInitiated)
+    /// CarLife 模式下：握手先行，收到 0x8001 后才请求 CarPlay 视频源（3 秒兜底）。
+    private var carPlayRequestPending = false
     private let controlBrowser = CarPlayControlBrowser()
     private let receiverBrowser = TDSCarKitReceiverBrowser()
     private let receiverPicker = UIButton(type: .system)
@@ -2726,9 +2728,39 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self.log("本机 CarPlay 启动计时：控制监听就绪，累计 \(elapsed) ms")
                 var live = config; live.port = port
                 self.controlBrowser.start()
-                // 同上：同步 XPC 必须离开主线程。
-                self.startProbeQueue.async { [weak self] in
-                    self?.sameDevice.start(configuration: live, identity: identity)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.running, self.localStartupID == startupID else { return }
+                    let fire = { [weak self] in
+                        // 同步 XPC 必须离开主线程。
+                        self?.startProbeQueue.async { [weak self] in
+                            self?.sameDevice.start(configuration: live, identity: identity)
+                        }
+                    }
+                    if self.outputMode == .carLife {
+                        // [新] CarLife 模式让握手字节先走：车机广播 0x8001 后再请求 CarPlay，
+                        // 避免车机的 CarPlay 会话挂起状态挡住 CarLife 握手。
+                        // 3 秒仍无 0x8001 就退回立即请求（部分车机要 CarPlay 唤醒才启动 CarLife 栈）。
+                        if self.receiver.wiredSawFirstReady {
+                            fire()
+                        } else {
+                            self.carPlayRequestPending = true
+                            self.receiver.onFirstHeadUnitReady = { [weak self] in
+                                guard let self, self.running, self.carPlayRequestPending else { return }
+                                self.carPlayRequestPending = false
+                                self.log("有线 CarLife：握手先行 —— 现在请求 CarPlay 视频源")
+                                fire()
+                            }
+                            self.log("有线 CarLife：等待车机广播 0x8001，收到后再请求 CarPlay（3 秒超时兜底）")
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                                guard let self, self.running, self.carPlayRequestPending else { return }
+                                self.carPlayRequestPending = false
+                                self.log("有线 CarLife：3 秒未收到 0x8001，退回立即请求 CarPlay 唤醒车机")
+                                fire()
+                            }
+                        }
+                    } else {
+                        fire()
+                    }
                 }
             }
             prepareExternalOutput(configuration: config)
