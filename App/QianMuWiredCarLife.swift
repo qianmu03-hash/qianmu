@@ -449,10 +449,18 @@ enum WCLCodec {
     /// input 内部帧：8 字节头 = [len:u16][a:u16][channel:u16][command:u16]
     /// 证据：FUN_1001bac0c 取 8 字节，bswap16(+2) 与 bswap16(+6)。
     static func encodeInput(_ f: WCLInputFrame) -> Data {
+        // [确认] FUN_1001b8920（wired_decomp.txt:19310-19343）依次 append：
+        //   1) BE16(payload 长度)
+        //   2) BE16(param_1 & 0xFFFF)      ← channel
+        //   3) 常量 0x0600 直接写进 ushort（**不做 bswap**），小端内存序 → 线上是 00 06，
+        //      即 BE16(6) = 内部帧类型 6。这和 control 帧第三字段恒为 1（类型 1）是同一套规则。
+        //   4) BE16(param_1 >> 16)         ← command
+        //   5) payload
+        // 解析器 FUN_1001bac0c 读 bswap16(+2)=channel、bswap16(+6)=command，正好对应。
         var d = Data()
         d.append(BE.putU16(UInt16(min(f.payload.count, 0xFFFF))))
-        d.append(BE.putU16(0))
         d.append(BE.putU16(f.channel))
+        d.append(BE.putU16(6))
         d.append(BE.putU16(f.command))
         d.append(f.payload)
         return d
@@ -1148,6 +1156,11 @@ final class WiredCarLifeOutput {
     private let reportLock = NSLock()
     /// 车机发了几次 0x8001（用于判断它是不是在等我们的应答）。
     private var headUnitReadyCount = 0
+    /// 能力批次是否已发（1.7.7 只发一次）。
+    private var capabilityBatchSent = false
+    /// 0x0036 心跳计数器（1.7.7 每次 +200）。
+    private var heartbeatCounter: UInt64 = 0
+    private var heartbeatTimer: DispatchSourceTimer?
     private func mark(_ text: String) {
         reportLock.lock()
         report.append(text)
@@ -1429,6 +1442,7 @@ final class WiredCarLifeOutput {
             sendHandshakeSequence()
         case WCLCommand.deviceInfoAck.slotIndex:
             onLog?("有线 CarLife：车机已接受设备信息")
+            sendCapabilityBatch()
             delegate?.wiredCarLifeRequiresKeyframe("有线 CarLife 握手")
         case WCLCommand.headUnitFeatures.slotIndex:
             onLog?("有线 CarLife：车机功能列表已收到")
@@ -1453,12 +1467,10 @@ final class WiredCarLifeOutput {
         case WCLCommand.handshakeEnd.slotIndex:
             completeHandshake()
         case WCLCommand.heartbeat.slotIndex:
-            // [确认] 0x8046 心跳 vs 孤立事件的处理见 FUN_1001b1c14。
-            if f.payload.count >= 1 {
-                onLog?("有线 CarLife：0x8046 是孤立事件，按「车机停止导航订阅」处理")
-            } else {
-                onLog?("有线 CarLife：0x8046 按心跳处理")
-            }
+            // [确认] 0x8043 是车机心跳，收到就发能力批次（仅一次）并起 1s 心跳。
+            onLog?("有线 CarLife：收到车机心跳 0x8043（负载 \(f.payload.count) 字节）")
+            sendCapabilityBatch()
+            startHeartbeat()
         default:
             onLog?("有线 CarLife：未知命令 0x\(String(f.command, radix: 16))，负载 \(f.payload.count) 字节")
         }
@@ -1562,6 +1574,55 @@ final class WiredCarLifeOutput {
         // 0x001B 在握手阶段是空载荷（1.7.7 传 nil Data），音频参数等真正起播时再发。
         sendControl(.sync, payload: Data(), channel: 3)
         sendControl(.screenOn, payload: Data(), channel: 3)
+    }
+
+    /// 按原始命令码发控制帧（枚举里名字与 1.7.7 语义不完全对应，直接用码更稳）。
+    private func sendControl(raw cmd: UInt16, payload: Data, channel: UInt16) {
+        guard let c = WCLCommand(rawValue: cmd) else { return }
+        sendControl(c, payload: payload, channel: channel)
+    }
+
+    /// [确认] 1.7.7 FUN_1001ac568（10298-10391 行）的「能力批次」，只在首次收到
+    /// 0x8043/0x8003/0x8027 时发一次。五帧的 type 与载荷各不相同，不能合并。
+    private func sendCapabilityBatch() {
+        guard !capabilityBatchSent else { return }
+        capabilityBatchSent = true
+        onLog?("有线 CarLife：发送能力批次")
+        // 0x0044  type=3  v(1,1) + m(2, v(1,0)+v(2,1))
+        sendControl(raw: 0x0044, payload: Data([0x08, 0x01, 0x12, 0x04, 0x08, 0x00, 0x10, 0x01]), channel: 3)
+        // 0x004B  type=2  v(1,1)
+        sendControl(raw: 0x004B, payload: Data([0x08, 0x01]), channel: 2)
+        // 0x0051  type=1  空
+        sendControl(raw: 0x0051, payload: Data(), channel: 1)
+        // 0x0026  type=3  v(1,1) + 4× m(2, v(1,X)+v(2,0))，X = 4,3,4,2
+        var cap = Data([0x08, 0x01])
+        for x in [4, 3, 4, 2] {
+            cap.append(contentsOf: [0x12, 0x04, 0x08, UInt8(x), 0x10, 0x00])
+        }
+        sendControl(raw: 0x0026, payload: cap, channel: 3)
+        // 0x0031  type=3  空
+        sendControl(raw: 0x0031, payload: Data(), channel: 3)
+    }
+
+    /// [确认] 0x0036 心跳：≈1s 一次，payload 是递增计数器（每次 +200），type=2。
+    private func startHeartbeat() {
+        guard heartbeatTimer == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: timerQueue)
+        t.schedule(deadline: .now() + 1.0, repeating: 1.0, leeway: .milliseconds(50))
+        t.setEventHandler { [weak self] in self?.sendHeartbeat() }
+        heartbeatTimer = t
+        t.resume()
+    }
+
+    private func sendHeartbeat() {
+        guard streaming else { return }
+        heartbeatCounter += 200
+        var d = Data()
+        var x = heartbeatCounter
+        while true {
+            if x > 0x7F { d.append(UInt8(x & 0x7F) | 0x80); x >>= 7 } else { d.append(UInt8(x)); break }
+        }
+        sendControl(.clientHeartbeat, payload: d, channel: 2)
     }
 
     private func redeclareAudio() {
@@ -2041,6 +2102,10 @@ extension WiredCarLifeOutput {
     /// 清理所有定时器与重连任务。
     func invalidateTimers() {
         stopLyricMarquee()
+        heartbeatTimer?.cancel()
+        heartbeatTimer = nil
+        capabilityBatchSent = false
+        heartbeatCounter = 0
         transport.cancelReconnect()
     }
 }
