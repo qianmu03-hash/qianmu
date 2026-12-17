@@ -382,10 +382,15 @@ enum WCLCodec {
     //   旧实现把命令读在 offset 4，所以永远匹配不上，握手从没开始。
 
     static func encodeControl(_ f: WCLControlFrame) -> Data {
+        // [确认] 8 字节头，全部大端 u16（FUN_1001b8350 逐条 store 确认）：
+        //   [0:2] payload 长度
+        //   [2:4] type（2 = 就绪应答，3 = 常规控制）
+        //   [4:6] yyAddress，1.7.7 恒为 1 —— 之前我们这里填 0，车机不认
+        //   [6:8] 命令码
         var d = Data()
         d.append(BE.putU16(UInt16(min(f.payload.count, 0xFFFF))))
         d.append(BE.putU16(f.channel))
-        d.append(BE.putU16(f.subtype))
+        d.append(BE.putU16(f.subtype == 0 ? 1 : f.subtype))
         d.append(BE.putU16(f.command))
         d.append(f.payload)
         return d
@@ -414,6 +419,31 @@ enum WCLCodec {
         d.append(BE.putU16(f.flag))
         d.append(f.data)
         return d
+    }
+
+    /// 把任意输入归一成 4 字节起始码的 Annex-B。
+    ///
+    /// [确认] 1.7.7 的 FUN_1001b4670：
+    ///   - 已经是 00 00 00 01 → 原样返回（起始码保留，不剥）
+    ///   - 00 00 01 → 补一个 0x00 变成 4 字节
+    ///   - 否则当 AVCC（4 字节大端长度前缀）→ 逐 NALU 换成 00 00 00 01 + NALU
+    /// 编码器本身不做任何转换，转换在上层。
+    static func normalizeAnnexB(_ raw: Data) -> Data {
+        guard raw.count >= 4 else { return raw }
+        let b = [UInt8](raw)
+        if b[0] == 0, b[1] == 0, b[2] == 0, b[3] == 1 { return raw }
+        if b[0] == 0, b[1] == 0, b[2] == 1 { return Data([0x00]) + raw }
+        var out = Data()
+        var i = 0
+        while i + 4 <= b.count {
+            let len = Int(b[i]) << 24 | Int(b[i + 1]) << 16 | Int(b[i + 2]) << 8 | Int(b[i + 3])
+            i += 4
+            guard len > 0, i + len <= b.count else { break }
+            out.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+            out.append(raw.subdata(in: i..<(i + len)))
+            i += len
+        }
+        return out.isEmpty ? raw : out
     }
 
     /// input 内部帧：8 字节头 = [len:u16][a:u16][channel:u16][command:u16]
@@ -1052,7 +1082,9 @@ enum WCLPayloadBuilder {
         }
         put(&d, 0xE, machine.isEmpty ? "iPhone" : machine)
         put(&d, 0x24, UIDevice.current.systemVersion)
-        put(&d, 0x26, "ken21TempMDTo")
+        // [确认] 1.7.7 FUN_1001b4240 第 38 字段是固定串 "TempMDToken1 3"（14 字节，
+        // 反编译字节 B2 02 0E 54 65 6D 70 4D 44 54 6F 6B 65 6E 31 20 33）。
+        put(&d, 0x26, "TempMDToken1 3")
         return d
     }
 
@@ -1518,10 +1550,18 @@ final class WiredCarLifeOutput {
         //   0x0018  → channel 3   （屏幕开）
         //   0x001B  → channel 3   （音频参数）
         // 这一段里 1.7.7 **不发 0x004B**，之前我们多发了，且通道号全填 0。
-        sendControl(.readyAck, payload: Data(), channel: 2)
+        // [确认] 1.7.7 FUN_1001a7494 case 0（7673-7730 行）的完整四帧，顺序不能换：
+        //   1) 0x0002  type=2  payload 08 01
+        //   2) 0x0004  type=3  payload 设备信息
+        //   3) 0x001B  type=3  payload 空
+        //   4) 0x0018  type=3  payload 空
+        // 0x0002 的载荷：FUN_100029f04(1, 1, Data()) → protobuf 单字段 varint，
+        // tag = 1<<3 = 0x08、值 = 1，即 2 字节 08 01。
+        sendControl(.readyAck, payload: Data([0x08, 0x01]), channel: 2)
         sendControl(.deviceInfo, payload: WCLPayloadBuilder.deviceInfo(), channel: 3)
+        // 0x001B 在握手阶段是空载荷（1.7.7 传 nil Data），音频参数等真正起播时再发。
+        sendControl(.sync, payload: Data(), channel: 3)
         sendControl(.screenOn, payload: Data(), channel: 3)
-        sendControl(.sync, payload: WCLPayloadBuilder.audioParameters(), channel: 3)
     }
 
     private func redeclareAudio() {
@@ -1567,6 +1607,8 @@ final class WiredCarLifeOutput {
     /// [确认] FUN_1001af4e0：音频通道开启后进入「等待 PCM」状态。
     private func startAudioPlayback() {
         onLog?("有线 CarLife：开始音频起播序列")
+        // 起播时才把音频参数发给车机（1.7.7 在握手阶段发的是空 0x001B）。
+        sendControl(.sync, payload: WCLPayloadBuilder.audioParameters(), channel: 3)
         onLog?("有线 CarLife：音频通道已开启，等待 PCM")
     }
 
@@ -1598,7 +1640,7 @@ final class WiredCarLifeOutput {
         }
     }
 
-    func sendVideoFrame(_ nalu: Data, isKeyframe: Bool) {
+    func sendVideoFrame(_ annexb: Data, isKeyframe: Bool) {
         if !streaming { return }
         checkAudioHealth()
         // 暂停推流窗口：车机读得慢时先排空缓冲（逆向自 FUN_1001a20fc 的 videoPauseUntil）。
@@ -1625,7 +1667,10 @@ final class WiredCarLifeOutput {
             videoDroppedSinceLastEval += 1
             if isKeyframe { onLog?("有线 CarLife：画面积压，已丢弃帧（保持最新，降低延迟）") }
         }
-        let inner = WCLCodec.encodeMedia(WCLMediaFrame(channel: 0, flag: isKeyframe ? 1 : 0, data: nalu),
+        // [确认] 1.7.7 视频帧恒为 channel=2（ANTBMSProtocol.format = .modern）、
+        // flag=1（BigInt.isSigned = true），与是否关键帧无关。
+        // 关键帧判断在接收侧靠 NALU 类型，不靠 flag。
+        let inner = WCLCodec.encodeMedia(WCLMediaFrame(channel: 2, flag: 1, data: annexb),
                                          timestamp: 0)
         let frame = WCLCodec.encode(inner, type: .media)
         framesSent += 1
@@ -1651,7 +1696,8 @@ final class WiredCarLifeOutput {
 
     func sendAudioPCM(_ pcm: Data, timestamp: UInt64) {
         guard streaming else { return }
-        let inner = WCLCodec.encodeAudio(WCLAudioFrame(channel: 0, flag: 0,
+        // [确认] 1.7.7 音频数据帧 channel=3（ScreenStream.end）、flag=6（0x1001b90dc 返回 6）。
+        let inner = WCLCodec.encodeAudio(WCLAudioFrame(channel: 3, flag: 6,
                                                        timestamp: timestamp, data: pcm))
         audioChunksReceived += 1
         lastAudioChunkAt = Date()
@@ -1680,28 +1726,16 @@ final class WiredCarLifeOutput {
         delegate?.wiredCarLifeRequiresKeyframe(reason)
     }
 
-    /// CarPlay 接收链进来的是 Annex-B（含 00 00 00 01 起始码），
-    /// CarLife media 通道要逐个 NALU 送，这里拆开后按帧入队。
-    func appendVideo(_ annexb: Data, keyframe: Bool) {
+    /// CarPlay 接收链进来的是 Annex-B（含起始码）。
+    ///
+    /// [确认] 1.7.7 是**一个 access unit 一个 media 帧**（FUN_1001a20fc → FUN_1001b7f80 一次），
+    /// 不按 NALU 拆、不补 SPS/PPS、起始码原样保留。之前我们按 NALU 拆开逐个发，
+    /// 车机收到的是没有起始码的裸 NALU，解码不了。
+    func appendVideo(_ data: Data, keyframe: Bool) {
         guard streaming else { return }
-        var nalus: [Data] = []
-        var current: [UInt8] = []
-        let bytes = [UInt8](annexb)
-        var i = 0
-        func flush() {
-            if !current.isEmpty { nalus.append(Data(current)); current.removeAll(keepingCapacity: true) }
-        }
-        while i < bytes.count {
-            if i + 2 < bytes.count, bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 1 {
-                flush()
-                i += 3
-                if i < bytes.count, bytes[i] == 0 { i += 1 }   // 4 字节起始码
-                continue
-            }
-            current.append(bytes[i]); i += 1
-        }
-        flush()
-        for nalu in nalus where !nalu.isEmpty { sendVideoFrame(nalu, isKeyframe: keyframe) }
+        let annexb = WCLCodec.normalizeAnnexB(data)
+        guard !annexb.isEmpty else { return }
+        sendVideoFrame(annexb, isKeyframe: keyframe)
     }
 }
 
