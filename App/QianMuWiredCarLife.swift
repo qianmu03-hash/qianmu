@@ -664,6 +664,7 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
             self.skippedFrames = 0
             self.shouldPollForAccessory = false
             self.accessoryPollAttempts = 0
+            self.flushPendingSends()
             if self.registeredForNotifications {
                 WCLAccessoryCenter.unregisterForLocalNotifications()
                 self.registeredForNotifications = false
@@ -872,6 +873,11 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
             }
             drainBuffer()
 
+        case .hasSpaceAvailable:
+            // [确认] 事件 4：输出端点窗口开了 → 继续灌待发队列。
+            // 实车关键路径：0x0002 写完后端点满，靠这个事件续发 0x0004/0x001B/0x0018。
+            drainSendQueue()
+
         case .errorOccurred:
             // [确认] 事件 8。
             let msg = (stream.streamError as NSError?)?.localizedDescription ?? "未知错误"
@@ -959,33 +965,77 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     func send(_ data: Data, completion: ((Bool) -> Void)? = nil) {
         queue.async { [weak self] in
             guard let self else { completion?(false); return }
-            completion?(self.writeOnQueue(data))
+            self.sendQueue.append((data, completion))
+            self.drainSendQueue()
         }
     }
 
-    /// 在传输队列上执行真正的写入；返回是否完整写出。
-    private func writeOnQueue(_ data: Data) -> Bool {
-        // [确认] 1.7.7 判定为 `streamStatus != 2 && streamStatus != 1` 才失败，
-        // 即接受 .open(2) 与 .opening(1)；这里对齐（旧实现误用了 .writing）。
+    /// 待发队列 + 重试。EA 输出端点是「一次一包」的窗口：端点没空时 write 返回 0，
+    /// **不是失败**，要等 NSStreamEventHasSpaceAvailable 再续写。
+    /// 实车证据（17:53:38）：0x0002 写入成功后车机 8ms 就回了媒体帧，但后续三帧
+    /// 全部「已写 0/N」——不是字节被拒，是端点窗口没开。之前直接报失败丢弃，
+    /// 导致车机只看到 0x0002 而永远收不到 0x0004/0x001B/0x0018，握手停在第一步。
+    private var sendQueue: [(Data, ((Bool) -> Void)?)] = []
+    private var sendRetryTimer: DispatchSourceTimer?
+    private static let sendRetryDelay: Double = 0.05
+    private static let sendMaxAttempts = 40   // 40 × 50ms = 2s，与旧超时一致
+
+    private func drainSendQueue() {
+        guard !sendQueue.isEmpty else { return }
         guard let out = output, out.streamStatus == .open || out.streamStatus == .opening else {
-            onFailure?("有线 CarLife：输出流不可用")
-            return false
+            // 流还没好：保留队列，等状态回调再灌。
+            scheduleSendRetry()
+            return
         }
-        var remaining = data.count
-        var offset = 0
-        let bytes = [UInt8](data)
-        while offset < remaining {
-            let chunk = min(WCL.writeChunkSize, remaining - offset)
-            let n = out.write(bytes, maxLength: chunk)
-            if n <= 0 { break }
-            offset += n
-            remaining -= n
+        while let (data, completion) = sendQueue.first {
+            var offset = 0
+            let bytes = [UInt8](data)
+            var stalled = false
+            while offset < data.count {
+                let chunk = min(WCL.writeChunkSize, data.count - offset)
+                let n = out.write(bytes, maxLength: chunk)
+                if n > 0 { offset += n; continue }
+                // n == 0：端点满（暂不可写）；n < 0：真错误。
+                if n == 0, offset == 0 { stalled = true }   // 整包一个字节都没进 → 等窗口
+                break
+            }
+            if offset >= data.count {
+                sendQueue.removeFirst()
+                completion?(true)
+                continue
+            }
+            if !stalled {
+                // 半包后真错误：报告并丢弃（与 1.7.7 的「错误={4}」路径一致）。
+                sendQueue.removeFirst()
+                onFailure?("有线 CarLife：写入阻塞 \(WCL.writeTimeoutSeconds)s 超时（已写 \(offset)/\(data.count) 字节，流状态=\(out.streamStatus.rawValue)）")
+                completion?(false)
+                continue
+            }
+            // stalled：留在队首，等 HasSpaceAvailable / 重试定时器。
+            scheduleSendRetry()
+            return
         }
-        if offset < data.count {
-            onFailure?("有线 CarLife：写入阻塞 \(WCL.writeTimeoutSeconds)s 超时（已写 \(offset)/\(data.count) 字节，流状态=\(out.streamStatus.rawValue)）")
-            return false
+    }
+
+    private func scheduleSendRetry() {
+        guard sendRetryTimer == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + Self.sendRetryDelay)
+        t.setEventHandler { [weak self] in
+            self?.sendRetryTimer = nil
+            self?.drainSendQueue()
         }
-        return true
+        sendRetryTimer = t
+        t.resume()
+    }
+
+    /// 流关闭/重连时清空待发队列并通知调用方失败。
+    private func flushPendingSends() {
+        sendRetryTimer?.cancel()
+        sendRetryTimer = nil
+        let pending = sendQueue
+        sendQueue.removeAll()
+        for (_, completion) in pending { completion?(false) }
     }
 
     /// 重连退避：0.6 秒内重复通知只记一次（逆向自 FUN_1001a0038 的 `dVar29 < 0.6`）。
@@ -1162,6 +1212,19 @@ final class WiredCarLifeOutput {
     private(set) var sawHeadUnitReady = false
     /// 能力批次是否已发（1.7.7 只发一次）。
     private var capabilityBatchSent = false
+    /// 车机 keepalive 回应计数（首个用于日志）。
+    private var keepaliveEchoes = 0
+    private var lastKeepaliveSent: Date?
+
+    /// 媒体通道 keepalive：channel=2、flag=2、空载荷（1.7.7 的 1s 定时器同样发这个）。
+    private func sendMediaKeepalive() {
+        let now = Date()
+        if let last = lastKeepaliveSent, now.timeIntervalSince(last) < 0.5 { return }
+        lastKeepaliveSent = now
+        let inner = WCLCodec.encodeMedia(WCLMediaFrame(channel: 2, flag: 2, data: Data()),
+                                         timestamp: 0)
+        transport.send(WCLCodec.encode(inner, type: .media))
+    }
     private var heartbeatTimer: DispatchSourceTimer?
     private func mark(_ text: String) {
         reportLock.lock()
@@ -1490,7 +1553,20 @@ final class WiredCarLifeOutput {
 
     private func handleMedia(_ p: Data) {
         guard let f = WCLCodec.decodeMedia(p) else { return }
-        // 车机→手机的媒体数据；1.7.7 中多数情况只记为「未解析」。
+        // [确认] keepalive：channel=2、flag=2（FUN_1001b90c0(2, DAT_100269c04=2)，
+        // wired_decomp 3524 行）且载荷为空 —— 车机回应我们握手成功的信号
+        // （实车 17:53:38.586：0x0002 写入 8ms 后就到了）。
+        if f.channel == 2, f.flag == 2, f.data.isEmpty {
+            keepaliveEchoes += 1
+            if keepaliveEchoes == 1 {
+                onLog?("有线 CarLife：车机 keepalive 回应（0x0002 已接受，CarLife 通道已激活）")
+                mark("keepalive 回应")
+            }
+            // 对端回我们自己的 keepalive（429 的 1s 定时器同样发 channel=2 flag=2 空媒体帧），
+            // 节流 0.5s 防止双方向计时器叠加成风暴。
+            sendMediaKeepalive()
+            return
+        }
         onLog?("有线 CarLife：收到车机媒体数据 \(f.data.count) 字节（未解析）")
     }
 
