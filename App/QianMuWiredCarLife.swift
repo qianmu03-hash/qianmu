@@ -1235,6 +1235,8 @@ final class WiredCarLifeOutput {
     private var handshakeBatchSent = 0
     /// 车机是否已广播过 0x8001（跨线程只读布尔，供上层决定 CarPlay 请求时机）。
     private(set) var sawHeadUnitReady = false
+    /// 输入帧计数（前 5 帧全打日志）。
+    private var inputFrameCount = 0
     /// 首帧画面发出后打一行分辨率日志（对齐 429）。
     private var firstVideoFrameSent = false
     /// 能力批次是否已发（1.7.7 只发一次）。
@@ -1242,15 +1244,41 @@ final class WiredCarLifeOutput {
     /// 车机 keepalive 回应计数（首个用于日志）。
     private var keepaliveEchoes = 0
     private var lastKeepaliveSent: Date?
+    /// 触摸空闲恢复（1.7.7「触屏空闲恢复」机制）：触摸停 5 秒就发 0x0008 显示参数，
+    /// 唤醒车机的触摸发送层。533 实车：握手全通、画面正常，但车机一个触摸帧都不发。
+    private var lastTouchReceivedAt: Date?
+    private var lastDisplayParamsSent: Date?
 
     /// 媒体通道 keepalive：channel=2、flag=2、空载荷（1.7.7 的 1s 定时器同样发这个）。
     private func sendMediaKeepalive() {
         let now = Date()
         if let last = lastKeepaliveSent, now.timeIntervalSince(last) < 0.5 { return }
         lastKeepaliveSent = now
+        checkTouchRecovery()
         let inner = WCLCodec.encodeMedia(WCLMediaFrame(channel: 2, flag: 2, data: Data()),
                                          timestamp: 0)
         transport.send(WCLCodec.encode(inner, type: .media))
+    }
+
+    private func checkTouchRecovery() {
+        guard handshakeComplete, streaming else { return }
+        let now = Date()
+        if let last = lastTouchReceivedAt, now.timeIntervalSince(last) < 5 { return }
+        if let sent = lastDisplayParamsSent, now.timeIntervalSince(sent) < 5 { return }
+        lastDisplayParamsSent = now
+        onLog?("有线 CarLife：触摸空闲，发送显示参数 0x0008 唤醒车机触摸")
+        sendDisplayParams()
+    }
+
+    /// [确认] 0x0008：protobuf v(1,width) v(2,height) v(3,maxFPS)，header type=3
+    /// （FUN_1001a9614 / FUN_1001ad178，wired_decomp 9078/10693/10937 行）。
+    private func sendDisplayParams() {
+        let v = vehicleDisplaySize.width > 0 ? vehicleDisplaySize : (width: 1280, height: 720, fps: 30)
+        var d = Data()
+        put(&d, 1, v.width)
+        put(&d, 2, v.height)
+        put(&d, 3, v.fps)
+        sendControl(raw: 0x0008, payload: d, channel: 3)
     }
     private var heartbeatTimer: DispatchSourceTimer?
     private func mark(_ text: String) {
@@ -1276,7 +1304,7 @@ final class WiredCarLifeOutput {
     /// 自适应分辨率。[确认] adaptiveResolution 字符串出现在 FUN_1001ab9cc。
     var adaptiveResolution = true
     /// 车辆显示尺寸（CarLife 虚拟坐标）。[确认] onVehicleDisplaySize 回调。
-    private(set) var vehicleDisplaySize = (width: 0, height: 0, fps: 0)
+    private(set) var vehicleDisplaySize = (width: 1280, height: 720, fps: 30)
     private var lastTouchDown: (id: Int, x: Int, y: Int)?
     private var observedTouchRange = (minX: Int.max, maxX: Int.min, minY: Int.max, maxY: Int.min)
     private var touchSamples = 0
@@ -1569,6 +1597,9 @@ final class WiredCarLifeOutput {
             delegate?.wiredCarLifeRequiresKeyframe("有线 CarLife 等待 CarPlay 推流")
         case WCLCommand.audioAck.slotIndex:
             handleAudioAck(f)
+        case WCLCommand.headUnitInfo.slotIndex:
+            onLog?("有线 CarLife：收到车机信息 0x8007，回应显示参数 0x0008")
+            sendDisplayParams()
         case WCLCommand.headUnitDisplay.slotIndex:
             handleHeadUnitDisplay(f)
         case WCLCommand.handshakeEnd.slotIndex:
@@ -1610,20 +1641,39 @@ final class WiredCarLifeOutput {
     /// [确认] 输入命令分发在 FUN_1001a9614，含触摸校准观测与坐标归一化日志。
     private func handleInput(_ p: Data) {
         guard let f = WCLCodec.decodeInput(p) else { return }
-        switch f.command {
-        case 0x00, 0x01, 0x02:   // [确认] 0=DOWN 1=UP 2=MOVE（1.7.7 字面量 DOWN/UP/MOVE）
-            let action = Int(f.command)
-            let (x, y) = parseTouchPoint(f.payload)
-            ingestTouch(action: action, x: x, y: y)
-        default:
-            onLog?("有线 CarLife：车机按键 \(f.command)（0x\(String(f.command, radix: 16))）")
-            delegate?.wiredCarLifeDidReceiveKey(Int(f.command))
+        inputFrameCount += 1
+        if inputFrameCount <= 5 || inputFrameCount % 50 == 0 {
+            onLog?("有线 CarLife：收到输入帧 #\(inputFrameCount) cmd=0x\(String(f.command, radix: 16)) " +
+                   f.payload.prefix(16).map { String(format: "%02x", $0) }.joined())
         }
-    }
-
-    private func parseTouchPoint(_ p: Data) -> (Int, Int) {
-        guard p.count >= 8, let x = BE.u32(p, 0), let y = BE.u32(p, 4) else { return (0, 0) }
-        return (Int(x), Int(y))
+        switch f.command {
+        case 0x8001:
+            // [确认] 触摸：payload 是 protobuf {f1=action(0=DOWN/1=UP/2=MOVE), f2=x, f3=y}
+            // （FUN_1001b925c 按 header.command 选路，20155 行起；样例 08 00 10 64 18 C8）
+            let fields = Self.parseProtobufVarints(f.payload)
+            var action = -1, x = 0, y = 0
+            for (field, v) in fields {
+                switch field {
+                case 1: action = Int(v)
+                case 2: x = Int(v)
+                case 3: y = Int(v)
+                default: break
+                }
+            }
+            guard action >= 0, action <= 2 else {
+                onLog?("有线 CarLife：触摸帧解析失败 cmd=0x801 " + f.payload.prefix(16).map { String(format: "%02x", $0) }.joined())
+                return
+            }
+            lastTouchReceivedAt = Date()
+            ingestTouch(action: action, x: x, y: y)
+        case 0x8008:
+            // [确认] 实体按键：payload field1 = 键码（FUN_1001b925c 20140 行起）。
+            let fields = Self.parseProtobufVarints(f.payload)
+            let key = fields.first { $0.field == 1 }.map { Int($0.1) } ?? 0
+            delegate?.wiredCarLifeDidReceiveKey(key)
+        default:
+            onLog?("有线 CarLife：车机输入 cmd=0x\(String(f.command, radix: 16))（负载 \(f.payload.count) 字节）")
+        }
     }
 
     /// 触摸坐标归一化 + 范围观测 + 连续 (0,0) 检测 + 四角校准采点。
