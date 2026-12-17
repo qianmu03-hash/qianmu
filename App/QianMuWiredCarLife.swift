@@ -1158,8 +1158,6 @@ final class WiredCarLifeOutput {
     private var headUnitReadyCount = 0
     /// 能力批次是否已发（1.7.7 只发一次）。
     private var capabilityBatchSent = false
-    /// 0x0036 心跳计数器（1.7.7 每次 +200）。
-    private var heartbeatCounter: UInt64 = 0
     private var heartbeatTimer: DispatchSourceTimer?
     private func mark(_ text: String) {
         reportLock.lock()
@@ -1618,7 +1616,7 @@ final class WiredCarLifeOutput {
         guard streaming else { return }
         heartbeatCounter += 200
         var d = Data()
-        var x = heartbeatCounter
+        var x = UInt64(heartbeatCounter)
         while true {
             if x > 0x7F { d.append(UInt8(x & 0x7F) | 0x80); x >>= 7 } else { d.append(UInt8(x)); break }
         }
