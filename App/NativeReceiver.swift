@@ -99,6 +99,10 @@ final class NativeReceiver {
     var onCarLifeState: ((String) -> Void)?
     private let wiredCarLife = WiredCarLifeOutput()
     var onWiredCarLifeState: ((String) -> Void)?
+    /// 车机第一次广播 0x8001（主线程）。上层据此把 CarPlay 视频源请求排到握手之后。
+    var onFirstHeadUnitReady: (() -> Void)?
+    /// 车机是否已广播过 0x8001。
+    var wiredSawFirstReady: Bool { wiredCarLife.sawHeadUnitReady }
 
     /// 开始四角触摸校准（设置页入口）。校准期间点击只采点、不下发触摸。
     func startWiredTouchCalibration() { wiredCarLife.startTouchCalibration() }
@@ -394,6 +398,9 @@ final class NativeReceiver {
                 self.wiredCarLife.onTouchCalibrationProgress = { [weak self] count in
                     self?.log("有线 CarLife：四角校准进度 \(count)/4")
                     DispatchQueue.main.async { [weak self] in self?.onWiredCarLifeState?("校准 \(count)/4") }
+                }
+                self.wiredCarLife.onFirstHeadUnitReady = { [weak self] in
+                    self?.onFirstHeadUnitReady?()
                 }
                 self.wiredCarLife.delegate = self
                 self.wiredCarLife.start(log: { [weak self] in self?.log($0) })
