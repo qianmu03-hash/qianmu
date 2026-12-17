@@ -883,13 +883,13 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
             let msg = (stream.streamError as NSError?)?.localizedDescription ?? "未知错误"
             onLog?("有线 CarLife 流错误：\(msg)")
             onFailure?("有线 CarLife 流错误：\(msg)")
-            scheduleReconnect(reason: "有线 CarLife 流错误", after: 1.0)
+            scheduleReconnect(reason: "有线 CarLife 流错误", after: 0.4)
 
         case .endEncountered:
             // [确认] 事件 16。
             onLog?("有线 CarLife：USB 流已结束")
             onFailure?("有线 CarLife：USB 流已结束")
-            scheduleReconnect(reason: "有线 CarLife USB 流已结束", after: 1.0)
+            scheduleReconnect(reason: "有线 CarLife USB 流已结束", after: 0.4)
 
         default:
             break
@@ -1210,6 +1210,8 @@ final class WiredCarLifeOutput {
     private var handshakeBatchSent = 0
     /// 车机是否已广播过 0x8001（跨线程只读布尔，供上层决定 CarPlay 请求时机）。
     private(set) var sawHeadUnitReady = false
+    /// 首帧画面发出后打一行分辨率日志（对齐 429）。
+    private var firstVideoFrameSent = false
     /// 能力批次是否已发（1.7.7 只发一次）。
     private var capabilityBatchSent = false
     /// 车机 keepalive 回应计数（首个用于日志）。
@@ -1818,6 +1820,11 @@ final class WiredCarLifeOutput {
             guard isKeyframe else { return }
             waitingForKeyframe = false
             onLog?("有线 CarLife：关键帧已发出，解除等待并开始正常推流")
+        }
+        if !firstVideoFrameSent {
+            firstVideoFrameSent = true
+            let size = vehicleDisplaySize
+            onLog?("有线 CarLife：正在向车机发送画面（\(size.width)×\(size.height) @ \(size.fps) FPS）")
         }
         // 积压控制：待发超过上限就丢旧帧保最新（逆向自 videoBacklog / videoDroppedByBacklog）。
         videoBacklogLock.lock()
