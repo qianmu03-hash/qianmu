@@ -1512,14 +1512,20 @@ final class WiredCarLifeOutput {
     /// [确认] 握手序列：设备信息 + 音频参数 + 屏幕参数 + 模块清单。
     /// [强推断] 具体发送顺序依 case 0 分支的多次 FUN_1001be25c 调用。
     private func sendHandshakeSequence() {
-        sendControl(.deviceInfo, payload: WCLPayloadBuilder.deviceInfo())
-        sendControl(.micStart, payload: Data())
-        sendControl(.screenOn, payload: Data())
-        sendControl(.sync, payload: WCLPayloadBuilder.audioParameters())
+        // [确认] 1.7.7 FUN_1001a7494 case 0（反编译 7673-7730 行）的顺序与通道号：
+        //   0x0002  → channel 2   （先应答车机就绪）
+        //   0x0004  → channel 3   （设备信息）
+        //   0x0018  → channel 3   （屏幕开）
+        //   0x001B  → channel 3   （音频参数）
+        // 这一段里 1.7.7 **不发 0x004B**，之前我们多发了，且通道号全填 0。
+        sendControl(.readyAck, payload: Data(), channel: 2)
+        sendControl(.deviceInfo, payload: WCLPayloadBuilder.deviceInfo(), channel: 3)
+        sendControl(.screenOn, payload: Data(), channel: 3)
+        sendControl(.sync, payload: WCLPayloadBuilder.audioParameters(), channel: 3)
     }
 
     private func redeclareAudio() {
-        sendControl(.sync, payload: WCLPayloadBuilder.audioParameters())
+        sendControl(.sync, payload: WCLPayloadBuilder.audioParameters(), channel: 3)
         onLog?("有线 CarLife：补声明音频参数与元数据")
     }
 
@@ -1527,7 +1533,7 @@ final class WiredCarLifeOutput {
     private func handleAudioAck(_ f: WCLControlFrame) {
         onLog?("有线 CarLife：车机音频应答 \(f.payload.map { String(format: "%02x", $0) }.joined())（CarLife 音频通道\(f.channel)）")
         if f.payload.first != 0 {
-            sendControl(.screenOn, payload: Data())
+            sendControl(.screenOn, payload: Data(), channel: 3)
             onLog?("有线 CarLife：音源疑似切走，已重发 SCREEN_ON 保持画面")
         }
     }
