@@ -1156,6 +1156,10 @@ final class WiredCarLifeOutput {
     private let reportLock = NSLock()
     /// 车机发了几次 0x8001（用于判断它是不是在等我们的应答）。
     private var headUnitReadyCount = 0
+    /// 已发送的握手批次数（用于变体阶梯与前两批的详细日志）。
+    private var handshakeBatchSent = 0
+    /// 车机是否已广播过 0x8001（跨线程只读布尔，供上层决定 CarPlay 请求时机）。
+    private(set) var sawHeadUnitReady = false
     /// 能力批次是否已发（1.7.7 只发一次）。
     private var capabilityBatchSent = false
     private var heartbeatTimer: DispatchSourceTimer?
@@ -1294,6 +1298,9 @@ final class WiredCarLifeOutput {
     private let timerQueue = DispatchQueue(label: "com.Jan.Crelay.wiredcarlife.output")
     private var lyricScrollEnabled = true
     var onLyricWindow: ((String) -> Void)?
+    /// 车机第一次广播 0x8001 时触发（主线程）。上层据此决定何时请求 CarPlay 视频源，
+    /// 让握手字节先于 CarPlay 会话到达车机。
+    var onFirstHeadUnitReady: (() -> Void)?
 
     // -- 写失败 / 积压 / 自适应关键帧（逆向自 FUN_1001a20fc / FUN_1001a0038 / FUN_1001a0f78）--
     //
@@ -1434,9 +1441,16 @@ final class WiredCarLifeOutput {
         }
         switch cmd.slotIndex {
         case WCLCommand.headUnitReady.slotIndex:
-            mark("车机就绪 0x8001")
-            onLog?("有线 CarLife：收到车机就绪 0x8001（第 \(headUnitReadyCount + 1) 次），发送握手序列")
             headUnitReadyCount += 1
+            if headUnitReadyCount == 1 { sawHeadUnitReady = true }
+            mark("车机就绪 0x8001")
+            onLog?("有线 CarLife：收到车机就绪 0x8001（第 \(headUnitReadyCount) 次），发送握手序列")
+            if headUnitReadyCount == 3 {
+                onLog?("有线 CarLife：车机连续 3 次广播就绪但未接受握手；第 3 批起自动尝试载荷变体并记录写入结果")
+            }
+            if headUnitReadyCount == 1, let cb = onFirstHeadUnitReady {
+                DispatchQueue.main.async(execute: cb)
+            }
             sendHandshakeSequence()
         case WCLCommand.deviceInfoAck.slotIndex:
             onLog?("有线 CarLife：车机已接受设备信息")
@@ -1554,12 +1568,13 @@ final class WiredCarLifeOutput {
     /// [确认] 握手序列：设备信息 + 音频参数 + 屏幕参数 + 模块清单。
     /// [强推断] 具体发送顺序依 case 0 分支的多次 FUN_1001be25c 调用。
     private func sendHandshakeSequence() {
-        // [确认] 1.7.7 FUN_1001a7494 case 0（反编译 7673-7730 行）的顺序与通道号：
-        //   0x0002  → channel 2   （先应答车机就绪）
-        //   0x0004  → channel 3   （设备信息）
-        //   0x0018  → channel 3   （屏幕开）
-        //   0x001B  → channel 3   （音频参数）
-        // 这一段里 1.7.7 **不发 0x004B**，之前我们多发了，且通道号全填 0。
+        handshakeBatchSent += 1
+        // 变体阶梯：第 1-2 批按 build 429 原样（0x0002 载荷 08 01）；
+        // 第 3 批起换 08 02（回显车机 0x8001 广播里的 field1=2，部分固件按版本回显校验）。
+        let readyPayload: Data = handshakeBatchSent >= 3 ? Data([0x08, 0x02]) : Data([0x08, 0x01])
+        if handshakeBatchSent == 3 {
+            onLog?("有线 CarLife：切换握手变体 B —— 0x0002 载荷改为 08 02（回显车机版本）")
+        }
         // [确认] 1.7.7 FUN_1001a7494 case 0（7673-7730 行）的完整四帧，顺序不能换：
         //   1) 0x0002  type=2  payload 08 01
         //   2) 0x0004  type=3  payload 设备信息
@@ -1567,7 +1582,7 @@ final class WiredCarLifeOutput {
         //   4) 0x0018  type=3  payload 空
         // 0x0002 的载荷：FUN_100029f04(1, 1, Data()) → protobuf 单字段 varint，
         // tag = 1<<3 = 0x08、值 = 1，即 2 字节 08 01。
-        sendControl(.readyAck, payload: Data([0x08, 0x01]), channel: 2)
+        sendControl(.readyAck, payload: readyPayload, channel: 2)
         sendControl(.deviceInfo, payload: WCLPayloadBuilder.deviceInfo(), channel: 3)
         // 0x001B 在握手阶段是空载荷（1.7.7 传 nil Data），音频参数等真正起播时再发。
         sendControl(.sync, payload: Data(), channel: 3)
@@ -1615,7 +1630,8 @@ final class WiredCarLifeOutput {
     private func sendHeartbeat() {
         guard streaming else { return }
         heartbeatCounter += 200
-        var d = Data()
+        // [确认] 1.7.7 payload = v(1, counter) → protobuf field 1 varint：08 + varint。
+        var d = Data([0x08])
         var x = UInt64(heartbeatCounter)
         while true {
             if x > 0x7F { d.append(UInt8(x & 0x7F) | 0x80); x >>= 7 } else { d.append(UInt8(x)); break }
@@ -1677,10 +1693,23 @@ final class WiredCarLifeOutput {
                                                            subtype: subtype,
                                                            command: cmd.rawValue,
                                                            payload: payload))
-        // 发送侧也要留痕：车机反复重发 0x8001 时，必须能确认我们到底回了什么。
+        let frame = WCLCodec.encode(inner, type: .control)
+        let hex = { (d: Data) in d.map { String(format: "%02x", $0) }.joined() }
+        // 发送侧留痕：车机反复重发 0x8001 时，必须能确认我们到底回了什么、写入是否成功。
         onLog?("有线 CarLife：→ 发送 0x\(String(cmd.rawValue, radix: 16)) len=\(payload.count) " +
-               payload.prefix(20).map { String(format: "%02x", $0) }.joined())
-        transport.send(WCLCodec.encode(inner, type: .control))
+               hex(payload.prefix(20)))
+        let verbose = handshakeBatchSent <= 2
+        if verbose {
+            onLog?("    完整帧 \(frame.count)B: \(hex(frame))")
+        }
+        transport.send(frame) { [weak self] ok in
+            guard let self else { return }
+            if !ok {
+                self.onLog?("有线 CarLife：0x\(String(cmd.rawValue, radix: 16)) 写入失败")
+            } else if verbose {
+                self.onLog?("    0x\(String(cmd.rawValue, radix: 16)) 已写入 \(frame.count) 字节")
+            }
+        }
     }
 
     // -- 推流 -----------------------------------------------------------------
