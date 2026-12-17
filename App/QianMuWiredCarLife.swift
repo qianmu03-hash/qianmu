@@ -965,53 +965,78 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     func send(_ data: Data, completion: ((Bool) -> Void)? = nil) {
         queue.async { [weak self] in
             guard let self else { completion?(false); return }
-            self.sendQueue.append((data, completion))
+            let item = PendingWrite(bytes: [UInt8](data), completion: completion,
+                                    deadline: Date().addingTimeInterval(5.0),
+                                    name: "\(data.count)B")
+            self.sendQueue.append(item)
+            if self.sendQueue.count > Self.sendQueueLimit {
+                let dropped = self.sendQueue.removeFirst()
+                dropped.completion?(false)
+            }
             self.drainSendQueue()
         }
     }
 
-    /// 待发队列 + 重试。EA 输出端点是「一次一包」的窗口：端点没空时 write 返回 0，
-    /// **不是失败**，要等 NSStreamEventHasSpaceAvailable 再续写。
-    /// 实车证据（17:53:38）：0x0002 写入成功后车机 8ms 就回了媒体帧，但后续三帧
-    /// 全部「已写 0/N」——不是字节被拒，是端点窗口没开。之前直接报失败丢弃，
-    /// 导致车机只看到 0x0002 而永远收不到 0x0004/0x001B/0x0018，握手停在第一步。
-    private var sendQueue: [(Data, ((Bool) -> Void)?)] = []
+    /// 清空待发队列（车机重播 0x8001 = 解析器复位，旧字节全部是毒）。
+    func purgePending(reason: String) {
+        queue.async { [weak self] in
+            guard let self, !self.sendQueue.isEmpty else { return }
+            let n = self.sendQueue.count
+            let pending = self.sendQueue
+            self.sendQueue.removeAll()
+            self.onLog?("有线 CarLife：清空待发 \(n) 帧（\(reason)）")
+            for p in pending { p.completion?(false) }
+        }
+    }
+
+    /// 待发队列 + 续写。EA 输出端点是滑动窗口（实车验证一次吞 16384 字节）：
+    /// 部分写入后 write 返回 0 **不是失败**，留在队首等 HasSpaceAvailable 续写。
+    /// 532 实车教训：把「写了 16384/18876」当失败丢弃 → 车机收到截断 H.264 → 解析复位。
+    private final class PendingWrite {
+        let bytes: [UInt8]
+        let completion: ((Bool) -> Void)?
+        let deadline: Date
+        let name: String
+        var offset = 0
+        init(bytes: [UInt8], completion: ((Bool) -> Void)?, deadline: Date, name: String) {
+            self.bytes = bytes; self.completion = completion
+            self.deadline = deadline; self.name = name
+        }
+    }
+    private var sendQueue: [PendingWrite] = []
     private var sendRetryTimer: DispatchSourceTimer?
     private static let sendRetryDelay: Double = 0.05
-    private static let sendMaxAttempts = 40   // 40 × 50ms = 2s，与旧超时一致
+    private static let sendQueueLimit = 48
 
     private func drainSendQueue() {
+        let now = Date()
+        while let first = sendQueue.first, now > first.deadline {
+            sendQueue.removeFirst()
+            onLog?("有线 CarLife：\(first.name) 待发超时丢弃")
+            first.completion?(false)
+        }
         guard !sendQueue.isEmpty else { return }
         guard let out = output, out.streamStatus == .open || out.streamStatus == .opening else {
-            // 流还没好：保留队列，等状态回调再灌。
             scheduleSendRetry()
             return
         }
-        while let (data, completion) = sendQueue.first {
-            var offset = 0
-            let bytes = [UInt8](data)
-            var stalled = false
-            while offset < data.count {
-                let chunk = min(WCL.writeChunkSize, data.count - offset)
-                let n = out.write(bytes, maxLength: chunk)
-                if n > 0 { offset += n; continue }
-                // n == 0：端点满（暂不可写）；n < 0：真错误。
-                if n == 0, offset == 0 { stalled = true }   // 整包一个字节都没进 → 等窗口
-                break
-            }
-            if offset >= data.count {
-                sendQueue.removeFirst()
-                completion?(true)
+        while !sendQueue.isEmpty {
+            let item = sendQueue[0]
+            let remaining = item.bytes.count - item.offset
+            let chunk = min(WCL.writeChunkSize, remaining)
+            let sub = Array(item.bytes[item.offset..<(item.offset + chunk)])
+            let n = out.write(sub, maxLength: chunk)
+            if n > 0 {
+                item.offset += n
+                sendQueue[0] = item
+                if item.offset >= item.bytes.count {
+                    sendQueue.removeFirst()
+                    item.completion?(true)
+                }
                 continue
             }
-            if !stalled {
-                // 半包后真错误：报告并丢弃（与 1.7.7 的「错误={4}」路径一致）。
-                sendQueue.removeFirst()
-                onFailure?("有线 CarLife：写入阻塞 \(WCL.writeTimeoutSeconds)s 超时（已写 \(offset)/\(data.count) 字节，流状态=\(out.streamStatus.rawValue)）")
-                completion?(false)
-                continue
-            }
-            // stalled：留在队首，等 HasSpaceAvailable / 重试定时器。
+            // n == 0：端点窗口满，留队等 HasSpaceAvailable / 重试轮。
+            // n < 0：底层错误 —— 同样留队重试，deadline 到了再判死。
             scheduleSendRetry()
             return
         }
@@ -1035,7 +1060,7 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
         sendRetryTimer = nil
         let pending = sendQueue
         sendQueue.removeAll()
-        for (_, completion) in pending { completion?(false) }
+        for p in pending { p.completion?(false) }
     }
 
     /// 重连退避：0.6 秒内重复通知只记一次（逆向自 FUN_1001a0038 的 `dVar29 < 0.6`）。
@@ -1510,8 +1535,13 @@ final class WiredCarLifeOutput {
             if headUnitReadyCount == 1 { sawHeadUnitReady = true }
             mark("车机就绪 0x8001")
             onLog?("有线 CarLife：收到车机就绪 0x8001（第 \(headUnitReadyCount) 次），发送握手序列")
-            if headUnitReadyCount == 3 {
-                onLog?("有线 CarLife：车机连续 3 次广播就绪但未接受握手；第 3 批起自动尝试载荷变体并记录写入结果")
+            if headUnitReadyCount > 1 {
+                // 车机重播 0x8001 = 它的解析器复位了（多半是收到过截断帧）。
+                // 旧待发字节全成毒药：清空、重置会话内状态、重走握手、申请新关键帧。
+                transport.purgePending(reason: "车机复位重握手")
+                capabilityBatchSent = false
+                waitingForKeyframe = true
+                delegate?.wiredCarLifeRequiresKeyframe("有线 CarLife 车机复位")
             }
             if headUnitReadyCount == 1, let cb = onFirstHeadUnitReady {
                 DispatchQueue.main.async(execute: cb)
@@ -1647,12 +1677,7 @@ final class WiredCarLifeOutput {
     /// [强推断] 具体发送顺序依 case 0 分支的多次 FUN_1001be25c 调用。
     private func sendHandshakeSequence() {
         handshakeBatchSent += 1
-        // 变体阶梯：第 1-2 批按 build 429 原样（0x0002 载荷 08 01）；
-        // 第 3 批起换 08 02（回显车机 0x8001 广播里的 field1=2，部分固件按版本回显校验）。
-        let readyPayload: Data = handshakeBatchSent >= 3 ? Data([0x08, 0x02]) : Data([0x08, 0x01])
-        if handshakeBatchSent == 3 {
-            onLog?("有线 CarLife：切换握手变体 B —— 0x0002 载荷改为 08 02（回显车机版本）")
-        }
+        // [确认] 载荷 08 01 已实车验证：530 日志显示车机 8ms 即回应媒体帧（0x0002 被接受）。
         // [确认] 1.7.7 FUN_1001a7494 case 0（7673-7730 行）的完整四帧，顺序不能换：
         //   1) 0x0002  type=2  payload 08 01
         //   2) 0x0004  type=3  payload 设备信息
@@ -1660,7 +1685,7 @@ final class WiredCarLifeOutput {
         //   4) 0x0018  type=3  payload 空
         // 0x0002 的载荷：FUN_100029f04(1, 1, Data()) → protobuf 单字段 varint，
         // tag = 1<<3 = 0x08、值 = 1，即 2 字节 08 01。
-        sendControl(.readyAck, payload: readyPayload, channel: 2)
+        sendControl(.readyAck, payload: Data([0x08, 0x01]), channel: 2)
         sendControl(.deviceInfo, payload: WCLPayloadBuilder.deviceInfo(), channel: 3)
         // 0x001B 在握手阶段是空载荷（1.7.7 传 nil Data），音频参数等真正起播时再发。
         sendControl(.sync, payload: Data(), channel: 3)
@@ -1732,17 +1757,68 @@ final class WiredCarLifeOutput {
     }
 
     private func handleHeadUnitDisplay(_ f: WCLControlFrame) {
-        // [确认] 车机屏幕尺寸有效性判断："车机屏幕参数无效，沿用默认" /
-        //        "车机屏幕参数超出合理范围（{1}×{2}），已忽略"。
-        guard f.payload.count >= 8,
-              let w = BE.u32(f.payload, 0), let h = BE.u32(f.payload, 4),
-              w > 0, h > 0, w < 8000, h < 8000 else {
-            onLog?("有线 CarLife：车机屏幕参数无效，沿用默认")
+        // [确认] 该车型机的控制载荷全部是 protobuf（0x8003 载荷含 "Linux"、0x8027 是文本应答），
+        // 0x8046 的宽高大概率也是 protobuf varint 字段，而不是原始 u32。
+        // 策略：先按 protobuf 解析找 (100..8000) 的两个字段；失败再试原始 BE32；都失败打 hex。
+        let hex = f.payload.map { String(format: "%02x", $0) }.joined()
+        if f.payload.count >= 2, let w0 = f.payload.first, w0 & 0x7 == 0 {
+            let fields = Self.parseProtobufVarints(f.payload)
+            let dims = fields.filter { $0.1 >= 100 && $0.1 < 8001 }
+            if dims.count >= 2 {
+                let w = Int(dims[0].1), h = Int(dims[1].1)
+                vehicleDisplaySize = (w, h, 30)
+                delegate?.wiredCarLifeDidReportVehicleDisplaySize(w, h, 30)
+                onLog?("有线 CarLife：车机屏幕 \(w)×\(h)@30（protobuf: \(fields.map { "f\($0.0)=\($0.1)" }.joined(separator: ","))）")
+                return
+            }
+        }
+        // 兜底：原始 BE32 u32 w/h（旧实现）。
+        if f.payload.count >= 8,
+           let w = BE.u32(f.payload, 0), let h = BE.u32(f.payload, 4),
+           w > 0, h > 0, w < 8000, h < 8000 {
+            vehicleDisplaySize = (Int(w), Int(h), 30)
+            delegate?.wiredCarLifeDidReportVehicleDisplaySize(Int(w), Int(h), 30)
+            onLog?("有线 CarLife：车机屏幕 \(w)×\(h)@30（原始 u32）")
             return
         }
-        vehicleDisplaySize = (Int(w), Int(h), 30)
-        delegate?.wiredCarLifeDidReportVehicleDisplaySize(Int(w), Int(h), 30)
-        onLog?("有线 CarLife：车机屏幕 \(w)×\(h)@30（CarLife 虚拟坐标）")
+        onLog?("有线 CarLife：车机屏幕参数无效（hex: \(hex.prefix(48))），沿用默认")
+    }
+
+    /// 极简 protobuf varint 字段扫描（只支持 wire type 0/2/1/5，够诊断用）。
+    static func parseProtobufVarints(_ p: Data) -> [(field: Int, value: UInt64)] {
+        var out: [(field: Int, value: UInt64)] = []
+        let b = [UInt8](p)
+        var i = 0
+        func readVarint(_ start: Int) -> (UInt64, Int)? {
+            var v: UInt64 = 0, shift = 0, i = start
+            while i < b.count, shift < 64 {
+                let byte = b[i]
+                v |= UInt64(byte & 0x7F) << UInt64(shift)
+                shift += 7; i += 1
+                if byte & 0x80 == 0 { return (v, i) }
+            }
+            return nil
+        }
+        while i < b.count {
+            guard let (key, ni) = readVarint(i) else { break }
+            i = ni
+            let field = Int(key >> 3), wire = key & 7
+            switch wire {
+            case 0:
+                guard let (v, ni2) = readVarint(i) else { return out }
+                i = ni2
+                out.append((field, v))
+            case 2:
+                guard let (len, ni2) = readVarint(i) else { return out }
+                i = ni2 + Int(len)
+                if i > b.count { return out }
+            case 5: i += 4
+            case 1: i += 8
+            default: return out
+            }
+            if i > b.count { return out }
+        }
+        return out
     }
 
     /// [确认] FUN_1001a403c。
