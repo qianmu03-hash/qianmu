@@ -1275,9 +1275,9 @@ final class WiredCarLifeOutput {
     private func sendDisplayParams() {
         let v = vehicleDisplaySize.width > 0 ? vehicleDisplaySize : (width: 1280, height: 720, fps: 30)
         var d = Data()
-        put(&d, 1, v.width)
-        put(&d, 2, v.height)
-        put(&d, 3, v.fps)
+        WCLPayloadBuilder.put(&d, 1, v.width)
+        WCLPayloadBuilder.put(&d, 2, v.height)
+        WCLPayloadBuilder.put(&d, 3, v.fps)
         sendControl(raw: 0x0008, payload: d, channel: 3)
     }
     private var heartbeatTimer: DispatchSourceTimer?
