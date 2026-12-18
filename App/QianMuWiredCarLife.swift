@@ -90,6 +90,12 @@ enum WCL {
     /// [确认] FUN_1001bc750 @0x1001bc750: `accessoryPollAttempts < 8`。
     static let maxAccessoryPollAttempts = 8
 
+    /// 会话断开后寻找车机：先快速轮询（maxAccessoryPollAttempts × 0.5 秒），再转为每秒一次
+    /// 直到车机回来或用户停止。车机复位后 USB 会消失数秒再枚举（实车 00:23:47：
+    /// 断开后 5.3 秒才重新出现），原来的 3 次慢速重试会在车机回来之前就放弃。
+    /// 慢速查找阶段每隔多少秒打一条进度日志（0 表示不打）。
+    static let discoveryProgressLogSeconds = 20
+
     /// 启动时等待 CarPlay 首个 IDR 的宽容时间，超时先完成握手。
     /// [确认] 字符串 "有线 CarLife：等待 IDR 超过 1.5 秒，先完成握手（后续帧到达即补上）"。
     static let idrGraceSeconds = 1.5
@@ -613,6 +619,13 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     var onLog: ((String) -> Void)?
     var onFailure: ((String) -> Void)?
 
+    // 断开现场诊断：会话打开时刻、最近一次成功写入、入站帧计数、丢开是否已记录。
+    private var sessionOpenedAt: Date?
+    private var lastWriteAt: Date?
+    private var inboundFrames = 0
+    private var inboundBytes = 0
+    private var dropContextLogged = false
+
     /// 当前状态，[确认] state 是 String enum（closed/waitingForAccessory/opening/open）。
     private(set) var state: State = .closed {
         didSet { onState?(state) }
@@ -703,13 +716,15 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
             return
         }
         guard accessoryPollAttempts < WCL.maxAccessoryPollAttempts else {
-            // 连续 8 次没有配件就停，不再无限重试（避免空转把机器拖死）。
-            guard discoveryAttempts < 3 else {
-                onLog?("有线 CarLife：未发现支持 \(WCL.vehicleProtocol) 的 USB 车机，已停止轮询")
-                shouldPollForAccessory = false
-                return
+            // 快速轮询（0.5 秒 × 8 = 4 秒）用完后转慢速轮询。车机复位后 USB 会消失数秒
+            // 再枚举（实车 00:23:47：断开后 5.3 秒才重新出现），而 EAAccessoryDidConnect
+            // 不保证送达（实车 17:55:38：断开后 3 秒即放弃，此后再未重连）。
+            // 所以只要 App 仍在运行就一直慢速找，直到车机回来或用户点停止。
+            if discoveryAttempts == 0 {
+                onLog?("有线 CarLife：未发现支持 \(WCL.vehicleProtocol) 的 USB 车机，持续查找中")
+            } else if discoveryAttempts % WCL.discoveryProgressLogSeconds == 0 {
+                onLog?("有线 CarLife：仍在查找 USB 车机（\(discoveryAttempts) 秒）")
             }
-            onLog?("有线 CarLife：未发现支持 \(WCL.vehicleProtocol) 的 USB 车机")
             scheduleDiscoveryRetry()
             return
         }
@@ -734,7 +749,54 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
 
     private func handleDisconnectNotification() {
         onLog?("USB 车机已断开")
+        logDropContext(event: "系统断开通知", stream: nil)
         closeSessionKeepRunning()
+    }
+
+    /// 车机断开瞬间的第一手现场。实车里车机断开前手机端毫无异常（六次断开前 8 秒
+    /// 写入全部成功、车机也几乎不来帧），所以要把传输层能看到的都记下来：
+    /// 哪个流先结束、另一条流当时的状态、离最后一次成功写入多久、
+    /// 车机最后有没有留下半截帧、待发队列里堵着什么。每次会话只记一次。
+    private func logDropContext(event: String, stream: Stream?) {
+        guard !dropContextLogged else { return }
+        dropContextLogged = true
+        let now = Date()
+        func age(_ d: Date?) -> String { d.map { String(format: "%.2fs", now.timeIntervalSince($0)) } ?? "无" }
+        func name(_ s: Stream?) -> String {
+            guard let s else { return "无" }
+            if s === input { return "输入流" }
+            if s === output { return "输出流" }
+            return "未知流"
+        }
+        func status(_ s: Stream?) -> String {
+            guard let s else { return "无" }
+            switch s.streamStatus {
+            case .notOpen: return "notOpen"
+            case .opening: return "opening"
+            case .open: return "open"
+            case .reading: return "reading"
+            case .writing: return "writing"
+            case .atEnd: return "atEnd"
+            case .closed: return "closed"
+            @unknown default: return "unknown(\(s.streamStatus.rawValue))"
+            }
+        }
+        let err = stream?.streamError.map { "\(($0 as NSError).domain) \(($0 as NSError).code)" } ?? "无"
+        var parts = [
+            "触发=\(event)",
+            "流=\(name(stream))",
+            "输入流状态=\(status(input))",
+            "输出流状态=\(status(output))",
+            "流错误=\(err)",
+        ]
+        parts.append("会话已开=\(age(sessionOpenedAt))")
+        parts.append("距最后成功写入=\(age(lastWriteAt))")
+        parts.append("入站帧=\(inboundFrames) 帧/\(inboundBytes) 字节")
+        parts.append("读缓冲残留=\(readBuffer.count) 字节")
+        parts.append("待发 控制队=\(priorityQueue.count) 视频队=\(bulkQueue.count)")
+        if let head = priorityQueue.first { parts.append("控制队首=\(head.name) 已写 \(head.offset)/\(head.bytes.count)") }
+        if let head = bulkQueue.first { parts.append("视频队首=\(head.name) 已写 \(head.offset)/\(head.bytes.count) 半截=\(head.offset > 0)") }
+        onLog?("有线 CarLife：断开现场 " + parts.joined(separator: " | "))
     }
 
     // -- 会话建立 -------------------------------------------------------------
@@ -857,6 +919,10 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
                i.streamStatus == .open, o.streamStatus == .open {
                 state = .open
                 onLog?("有线 CarLife：EASession 已打开")
+                sessionOpenedAt = Date()
+                dropContextLogged = false
+                inboundFrames = 0
+                inboundBytes = 0
             }
 
         case .hasBytesAvailable:
@@ -882,12 +948,14 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
             // [确认] 事件 8。
             let msg = (stream.streamError as NSError?)?.localizedDescription ?? "未知错误"
             onLog?("有线 CarLife 流错误：\(msg)")
+            logDropContext(event: "流错误 \(msg)", stream: stream)
             onFailure?("有线 CarLife 流错误：\(msg)")
             scheduleReconnect(reason: "有线 CarLife 流错误", after: 0.4)
 
         case .endEncountered:
             // [确认] 事件 16。
             onLog?("有线 CarLife：USB 流已结束")
+            logDropContext(event: "流结束", stream: stream)
             onFailure?("有线 CarLife：USB 流已结束")
             scheduleReconnect(reason: "有线 CarLife USB 流已结束", after: 0.4)
 
@@ -931,6 +999,8 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
                     // 原始内部帧只在前几帧打十六进制，之后每 200 帧一次。
                     // 每帧都打会把日志直接灌到主线程（NSLog + UI 刷新），车机上表现就是卡死。
                     frameLogCount += 1
+                    inboundFrames += 1
+                    inboundBytes += payload.count + 1
                     let n = frameLogCount
                     if n <= 5 || n % 200 == 0 {
                         onLog?("有线 CarLife：收到 type=\(type.rawValue) len=\(payload.count) 第\(n)帧 " +
@@ -1066,12 +1136,13 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
         let n = out.write(sub, maxLength: chunk)
         if n > 0 {
             item.offset += n
-            q[0] = item
-            if item.offset >= item.bytes.count {
-                q.removeFirst()
-                item.completion?(true)
-            }
-            return false
+        q[0] = item
+        if item.offset >= item.bytes.count {
+            q.removeFirst()
+            item.completion?(true)
+            lastWriteAt = Date()
+        }
+        return false
         }
         if n < 0 {
             q.removeFirst()
@@ -1565,6 +1636,10 @@ final class WiredCarLifeOutput {
         streaming = false
         waitingForKeyframe = false
         handshakeComplete = false
+        // 每次启动都是新车机会话：清掉「已见过 0x8001」，否则下一次启动会跳过
+        // 「握手先行」直接请求 CarPlay，CarPlay 抢在握手前跑（实车 21:38:40：车机 51 秒不回 keepalive）。
+        sawHeadUnitReady = false
+        headUnitReadyCount = 0
         videoBacklogLock.lock()
         videoBacklog = 0
         videoBacklogLock.unlock()
