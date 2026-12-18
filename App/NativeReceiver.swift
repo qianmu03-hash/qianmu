@@ -1081,8 +1081,12 @@ extension NativeReceiver: WiredCarLifeOutputDelegate {
         let nx = min(max(Double(x) / Double(max(w - 1, 1)), 0), 1)
         let ny = min(max(Double(y) / Double(max(h - 1, 1)), 0), 1)
         switch action {
-        case 0, 1: touches(source: "wired-carlife", [TouchPoint(id: 0, x: nx, y: ny)])
-        default: touches(source: "wired-carlife", [])
+        case 0, 2:
+            // DOWN(0) / MOVE(2)：触点继续按住（slot 机制自动区分按下与移动）。
+            touches(source: "wired-carlife", [TouchPoint(id: 0, x: nx, y: ny)])
+        default:
+            // UP(1)：空点集 = 释放。
+            touches(source: "wired-carlife", [])
         }
     }
     func wiredCarLifeDidReceiveKey(_ key: Int) { /* 实体键映射待实车校准，先记日志 */ }
