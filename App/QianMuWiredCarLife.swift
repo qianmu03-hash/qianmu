@@ -1081,7 +1081,9 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
         }
         scheduleSendRetry()
         return true   // 端点窗口满
-    }private func scheduleSendRetry() {
+    }
+
+    private func scheduleSendRetry() {
         guard sendRetryTimer == nil else { return }
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + Self.sendRetryDelay)
