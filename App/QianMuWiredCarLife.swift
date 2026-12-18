@@ -1025,41 +1025,63 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
             scheduleSendRetry()
             return
         }
-        // 先灌完控制队列（心跳 2 秒不发车机就判死），再灌视频/音频；任一卡住就等窗口。
-        if drainOneQueue(&priorityQueue, out: out) { scheduleSendRetry(); return }
-        if drainOneQueue(&bulkQueue, out: out) { scheduleSendRetry(); return }
-    }
-
-    /// 灌一个队列。返回 true = 卡住（端点窗口满，留队首等 HasSpaceAvailable）；false = 已灌空。
-    private func drainOneQueue(_ q: inout [PendingWrite], out: OutputStream) -> Bool {
-        while !q.isEmpty {
-            let item = q[0]
-            let remaining = item.bytes.count - item.offset
-            let chunk = min(WCL.writeChunkSize, remaining)
-            let sub = Array(item.bytes[item.offset..<(item.offset + chunk)])
-            let n = out.write(sub, maxLength: chunk)
-            if n > 0 {
-                item.offset += n
-                q[0] = item
-                if item.offset >= item.bytes.count {
-                    q.removeFirst()
-                    item.completion?(true)
+        // 字节流铁律：控制帧只能在**帧边界**插队。视频帧写到一半时，
+        // 控制帧字节插进去会让车机解析器在 H.264 中间读到帧头 → 复位 → 等待界面。
+        // 所以：视频半截在途时先把视频灌完；只有视频没开始写（offset==0）时控制帧才可插队。
+        while true {
+            // 视频半截在途 → 必须先完成它
+            if let head = bulkQueue.first, head.offset > 0 {
+                if drainHeadOf(&bulkQueue, out: out) { return }
+                continue
+            }
+            // 控制帧优先（帧边界）
+            if !priorityQueue.isEmpty {
+                if drainHeadOf(&priorityQueue, out: out) { return }
+                continue
+            }
+            // 视频队列（帧边界）
+            if let head = bulkQueue.first {
+                if head.offset > 0 {
+                    // 视频帧超过 5 秒还没写完：放弃剩余部分，避免无限堵
+                    if Date() > head.deadline {
+                        bulkQueue.removeFirst()
+                        onLog?("有线 CarLife：\(head.name) 写入超时丢弃")
+                        head.completion?(false)
+                        continue
+                    }
                 }
+                if drainHeadOf(&bulkQueue, out: out) { return }
                 continue
             }
-            if n < 0 {
-                // 底层错误：与 1.7.7 的「错误={4}」路径一致，丢弃并报告。
-                q.removeFirst()
-                onFailure?("有线 CarLife：\(item.name) 底层写入错误，流状态=\(out.streamStatus.rawValue)")
-                item.completion?(false)
-                continue
-            }
-            return true   // n == 0：端点窗口满
+            return
         }
-        return false
     }
 
-    private func scheduleSendRetry() {
+    /// 灌队首一帧的当前剩余部分。返回 true = 卡住（端点窗口满，等窗口）；false = 有进展或已出队。
+    private func drainHeadOf(_ q: inout [PendingWrite], out: OutputStream) -> Bool {
+        let item = q[0]
+        let remaining = item.bytes.count - item.offset
+        let chunk = min(WCL.writeChunkSize, remaining)
+        let sub = Array(item.bytes[item.offset..<(item.offset + chunk)])
+        let n = out.write(sub, maxLength: chunk)
+        if n > 0 {
+            item.offset += n
+            q[0] = item
+            if item.offset >= item.bytes.count {
+                q.removeFirst()
+                item.completion?(true)
+            }
+            return false
+        }
+        if n < 0 {
+            q.removeFirst()
+            onFailure?("有线 CarLife：\(item.name) 底层写入错误，流状态=\(out.streamStatus.rawValue)")
+            item.completion?(false)
+            return false
+        }
+        scheduleSendRetry()
+        return true   // 端点窗口满
+    }private func scheduleSendRetry() {
         guard sendRetryTimer == nil else { return }
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + Self.sendRetryDelay)
