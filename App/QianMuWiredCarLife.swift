@@ -962,17 +962,15 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     ///   - 写失败时若「最后一部分也写不进去」判定为阻塞超时，报
     ///     "有线 CarLife：写入阻塞 {1}s 超时（已写 {2}/{3} 字节，错误={4}，流状态={5}，App={6}）"
     /// 异步发送。**必须异步**：调用方可能在传输队列上（拆帧回调），用 sync 会自锁。
-    func send(_ data: Data, completion: ((Bool) -> Void)? = nil) {
+    func send(_ data: Data, completion: ((Bool) -> Void)? = nil, priority: Bool = false) {
         queue.async { [weak self] in
             guard let self else { completion?(false); return }
             let item = PendingWrite(bytes: [UInt8](data), completion: completion,
                                     deadline: Date().addingTimeInterval(5.0),
                                     name: "\(data.count)B")
-            self.sendQueue.append(item)
-            if self.sendQueue.count > Self.sendQueueLimit {
-                let dropped = self.sendQueue.removeFirst()
-                dropped.completion?(false)
-            }
+            // 双队列：控制帧（心跳/握手/显示参数）插队，视频帧不许把心跳饿死
+            // （532 日志 07:39:40-07:39:50 心跳被视频堵了 10 秒，车机差点判死）。
+            if priority { self.priorityQueue.append(item) } else { self.bulkQueue.append(item) }
             self.drainSendQueue()
         }
     }
@@ -980,10 +978,11 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     /// 清空待发队列（车机重播 0x8001 = 解析器复位，旧字节全部是毒）。
     func purgePending(reason: String) {
         queue.async { [weak self] in
-            guard let self, !self.sendQueue.isEmpty else { return }
-            let n = self.sendQueue.count
-            let pending = self.sendQueue
-            self.sendQueue.removeAll()
+            guard let self, !self.priorityQueue.isEmpty || !self.bulkQueue.isEmpty else { return }
+            let n = self.priorityQueue.count + self.bulkQueue.count
+            let pending = self.priorityQueue + self.bulkQueue
+            self.priorityQueue.removeAll()
+            self.bulkQueue.removeAll()
             self.onLog?("有线 CarLife：清空待发 \(n) 帧（\(reason)）")
             for p in pending { p.completion?(false) }
         }
@@ -1003,43 +1002,61 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
             self.deadline = deadline; self.name = name
         }
     }
-    private var sendQueue: [PendingWrite] = []
+    private var priorityQueue: [PendingWrite] = []
+    private var bulkQueue: [PendingWrite] = []
     private var sendRetryTimer: DispatchSourceTimer?
     private static let sendRetryDelay: Double = 0.05
     private static let sendQueueLimit = 48
 
     private func drainSendQueue() {
         let now = Date()
-        while let first = sendQueue.first, now > first.deadline {
-            sendQueue.removeFirst()
+        while let first = priorityQueue.first, now > first.deadline {
+            priorityQueue.removeFirst()
             onLog?("有线 CarLife：\(first.name) 待发超时丢弃")
             first.completion?(false)
         }
-        guard !sendQueue.isEmpty else { return }
+        while let first = bulkQueue.first, now > first.deadline {
+            bulkQueue.removeFirst()
+            onLog?("有线 CarLife：\(first.name) 待发超时丢弃")
+            first.completion?(false)
+        }
+        guard !priorityQueue.isEmpty || !bulkQueue.isEmpty else { return }
         guard let out = output, out.streamStatus == .open || out.streamStatus == .opening else {
             scheduleSendRetry()
             return
         }
-        while !sendQueue.isEmpty {
-            let item = sendQueue[0]
+        // 先灌完控制队列（心跳 2 秒不发车机就判死），再灌视频/音频；任一卡住就等窗口。
+        if drainOneQueue(&priorityQueue, out: out) { scheduleSendRetry(); return }
+        if drainOneQueue(&bulkQueue, out: out) { scheduleSendRetry(); return }
+    }
+
+    /// 灌一个队列。返回 true = 卡住（端点窗口满，留队首等 HasSpaceAvailable）；false = 已灌空。
+    private func drainOneQueue(_ q: inout [PendingWrite], out: NSOutputStream) -> Bool {
+        while !q.isEmpty {
+            let item = q[0]
             let remaining = item.bytes.count - item.offset
             let chunk = min(WCL.writeChunkSize, remaining)
             let sub = Array(item.bytes[item.offset..<(item.offset + chunk)])
             let n = out.write(sub, maxLength: chunk)
             if n > 0 {
                 item.offset += n
-                sendQueue[0] = item
+                q[0] = item
                 if item.offset >= item.bytes.count {
-                    sendQueue.removeFirst()
+                    q.removeFirst()
                     item.completion?(true)
                 }
                 continue
             }
-            // n == 0：端点窗口满，留队等 HasSpaceAvailable / 重试轮。
-            // n < 0：底层错误 —— 同样留队重试，deadline 到了再判死。
-            scheduleSendRetry()
-            return
+            if n < 0 {
+                // 底层错误：与 1.7.7 的「错误={4}」路径一致，丢弃并报告。
+                q.removeFirst()
+                onFailure?("有线 CarLife：\(item.name) 底层写入错误，流状态=\(out.streamStatus.rawValue)")
+                item.completion?(false)
+                continue
+            }
+            return true   // n == 0：端点窗口满
         }
+        return false
     }
 
     private func scheduleSendRetry() {
@@ -1058,8 +1075,9 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     private func flushPendingSends() {
         sendRetryTimer?.cancel()
         sendRetryTimer = nil
-        let pending = sendQueue
-        sendQueue.removeAll()
+        let pending = priorityQueue + bulkQueue
+        priorityQueue.removeAll()
+        bulkQueue.removeAll()
         for p in pending { p.completion?(false) }
     }
 
@@ -1906,7 +1924,7 @@ final class WiredCarLifeOutput {
         if verbose {
             onLog?("    完整帧 \(frame.count)B: \(hex(frame))")
         }
-        transport.send(frame) { [weak self] ok in
+        transport.send(frame, priority: true) { [weak self] ok in
             guard let self else { return }
             if !ok {
                 self.onLog?("有线 CarLife：0x\(String(cmd.rawValue, radix: 16)) 写入失败")
