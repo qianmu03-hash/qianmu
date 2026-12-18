@@ -68,7 +68,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }()
     private var receivesAudioFromAnotherDevice: Bool { modeControl.selectedSegmentIndex == 0 }
     private var soundOutput: SoundOutput {
-        if outputMode == .carLife || outputMode == .carLinkDirect || outputMode == .airPlay || outputMode.usesInstrumentWiFi { return .phone }
+        // CarLife：声音走车机（EA 音频通道）——车机 0x8027 开了音频通道后必须持续收 PCM，
+        // 否则车机音频看门狗超时主动断 USB（538 实车日志 17:54:57/17:55:38）。
+        if outputMode == .carLife { return .carWithin }
+        if outputMode == .carLinkDirect || outputMode == .airPlay || outputMode.usesInstrumentWiFi { return .phone }
         if selectedSoundOutput == .carWithin && !receivesAudioFromAnotherDevice { return .phone }
         if selectedSoundOutput == .browser && !videoOutputSwitch.isOn { return .phone }
         return selectedSoundOutput
