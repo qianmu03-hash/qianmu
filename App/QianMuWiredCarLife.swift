@@ -90,10 +90,7 @@ enum WCL {
     /// [确认] FUN_1001bc750 @0x1001bc750: `accessoryPollAttempts < 8`。
     static let maxAccessoryPollAttempts = 8
 
-    /// 会话断开后寻找车机：先快速轮询（maxAccessoryPollAttempts × 0.5 秒），再转为每秒一次
-    /// 直到车机回来或用户停止。车机复位后 USB 会消失数秒再枚举（实车 00:23:47：
-    /// 断开后 5.3 秒才重新出现），原来的 3 次慢速重试会在车机回来之前就放弃。
-    /// 慢速查找阶段每隔多少秒打一条进度日志（0 表示不打）。
+    /// 慢速查找阶段每隔多少秒打一条进度日志。
     static let discoveryProgressLogSeconds = 20
 
     /// 启动时等待 CarPlay 首个 IDR 的宽容时间，超时先完成握手。
@@ -1136,13 +1133,13 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
         let n = out.write(sub, maxLength: chunk)
         if n > 0 {
             item.offset += n
-        q[0] = item
-        if item.offset >= item.bytes.count {
-            q.removeFirst()
-            item.completion?(true)
-            lastWriteAt = Date()
-        }
-        return false
+            q[0] = item
+            if item.offset >= item.bytes.count {
+                q.removeFirst()
+                item.completion?(true)
+                lastWriteAt = Date()
+            }
+            return false
         }
         if n < 0 {
             q.removeFirst()
@@ -1636,8 +1633,8 @@ final class WiredCarLifeOutput {
         streaming = false
         waitingForKeyframe = false
         handshakeComplete = false
-        // 每次启动都是新车机会话：清掉「已见过 0x8001」，否则下一次启动会跳过
-        // 「握手先行」直接请求 CarPlay，CarPlay 抢在握手前跑（实车 21:38:40：车机 51 秒不回 keepalive）。
+        // 「已见过 0x8001」只描述当前这一次启动。停止时清掉，下一次启动重新决定
+        // 是否等车机广播（否则上次会话的残留值会让握手先行被跳过）。
         sawHeadUnitReady = false
         headUnitReadyCount = 0
         videoBacklogLock.lock()
