@@ -962,7 +962,7 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     ///   - 写失败时若「最后一部分也写不进去」判定为阻塞超时，报
     ///     "有线 CarLife：写入阻塞 {1}s 超时（已写 {2}/{3} 字节，错误={4}，流状态={5}，App={6}）"
     /// 异步发送。**必须异步**：调用方可能在传输队列上（拆帧回调），用 sync 会自锁。
-    func send(_ data: Data, completion: ((Bool) -> Void)? = nil, priority: Bool = false) {
+    func send(_ data: Data, priority: Bool = false, completion: ((Bool) -> Void)? = nil) {
         queue.async { [weak self] in
             guard let self else { completion?(false); return }
             let item = PendingWrite(bytes: [UInt8](data), completion: completion,
