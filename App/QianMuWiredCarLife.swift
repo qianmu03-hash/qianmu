@@ -1031,7 +1031,7 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
     }
 
     /// 灌一个队列。返回 true = 卡住（端点窗口满，留队首等 HasSpaceAvailable）；false = 已灌空。
-    private func drainOneQueue(_ q: inout [PendingWrite], out: NSOutputStream) -> Bool {
+    private func drainOneQueue(_ q: inout [PendingWrite], out: OutputStream) -> Bool {
         while !q.isEmpty {
             let item = q[0]
             let remaining = item.bytes.count - item.offset
