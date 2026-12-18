@@ -875,19 +875,6 @@ final class NativeReceiver {
                         self?.videoOutput.appendAudio(buffer, stream: stream, stamp: stamp)
                     }
                 }
-                // [538 实车结论] CarLife 模式必须把 CarPlay 解码的 PCM 桥接到 EA 音频通道：
-                // 车机回了 0x8027（音频通道已开）却收不到任何 PCM → 车机音频看门狗超时 →
-                // 主动断 USB（实车日志 17:54:57/17:55:38 两次复位都是车机断的）。
-                // 音频桥接与 browserAudio 无关，CarLife 模式强制接。
-                if configuration.wiredCarLifeEnabled {
-                    media.onBrowserAudio = { [weak self] stream, buffer, stamp in
-                        guard let self else { return }
-                        // AAC/PCM 解码输出是 native Float32；CarLife 音频要 Int16 交错 PCM。
-                        guard let pcm = self.float32ToInt16Stereo(buffer) else { return }
-                        let ts = UInt64(stamp & 0xFFFF_FFFF)
-                        self.wiredCarLife.sendAudioPCM(pcm, timestamp: ts)
-                    }
-                }
                 if let nightMode { media.setNightMode(nightMode) }
                 var reportedProjectionVideo = false
                 let projectionVideoReady = onProjectionVideoReady
@@ -1085,22 +1072,6 @@ extension NativeReceiver: WiredCarLifeOutputDelegate {
     func wiredCarLifeRequiresKeyframe(_ reason: String) {
         requestKeyFrame(reason: reason)
     }
-    /// AVAudioPCMBuffer(Float32 非交错) → Int16 交错立体声 PCM（CarLife 音频通道要求 48000/2/16bit）。
-    private func float32ToInt16Stereo(_ buffer: AVAudioPCMBuffer) -> Data {
-        let frames = Int(buffer.frameLength)
-        let channels = min(Int(buffer.format.channelCount), 2)
-        var out = Data(capacity: frames * channels * 2)
-        guard let src = buffer.floatChannelData else { return out }
-        for f in 0..<frames {
-            for c in 0..<channels {
-                let sample = max(-1.0, min(1.0, src[c][f]))
-                var i16 = Int16(sample * 32767).littleEndian
-                withUnsafeBytes(of: &i16) { out.append(contentsOf: $0) }
-            }
-        }
-        return out
-    }
-
     func wiredCarLifeDidReceiveTouch(action: Int, x: Int, y: Int) {
         // 0=按下 1=移动 2=抬起（待实车校准）。
         // 坐标基准优先用车机上报的屏幕尺寸（车机触摸坐标系），没有则退回当前投屏分辨率。
