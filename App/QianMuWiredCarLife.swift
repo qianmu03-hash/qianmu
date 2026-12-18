@@ -1531,9 +1531,21 @@ final class WiredCarLifeOutput {
             self?.delegate?.wiredCarLifeDidFail(m)
         }
         transport.onState = { [weak self] s in
-            self?.mark("状态:\(s.rawValue)")
-            self?.onLog?("有线 CarLife：\(s.rawValue)")
-            self?.delegate?.wiredCarLifeDidUpdateState(s.rawValue)
+            guard let self else { return }
+            self.mark("状态:\(s.rawValue)")
+            // 新 EASession 挂上（.opening）= 车机会话从头开始：会话级标志全部复位，
+            // 否则 capabilityBatchSent 残留 true，新会话缺能力批次（537 实车日志验证）。
+            if s == .opening {
+                self.headUnitReadyCount = 0
+                self.handshakeBatchSent = 0
+                self.capabilityBatchSent = false
+                self.keepaliveEchoes = 0
+                self.waitingForKeyframe = true
+                self.handshakeComplete = false
+                self.lastDisplayParamsSent = nil
+            }
+            self.onLog?("有线 CarLife：\(s.rawValue)")
+            self.delegate?.wiredCarLifeDidUpdateState(s.rawValue)
         }
         transport.onFrame = { [weak self] framed in
             guard let self else { return }
