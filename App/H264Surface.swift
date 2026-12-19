@@ -254,16 +254,49 @@ final class H264Surface: UIView {
         display.flush()
     }
 
+    /// 进入后台：iOS 可能直接停掉解码器而不发任何通知，此时 display 还在「以为」自己能解码，
+    /// 我们继续 enqueue 帧但一个都不会被处理（实车 540 日志：12:25:11 进后台，
+    /// 最后一条「已解码」停在 12:24:53，22 秒零解码，车机 36 秒后断开）。
+    /// 所以进后台时主动把解码管线标记为需要重建，让下一帧走「等待关键帧」路径。
+    func prepareForBackground() {
+        guard !suspended, format != nil else { return }
+        display.stopRequestingMediaData(); requesting = false
+        pending.removeAll(); pendingBytes = 0
+        hasEnqueuedFrame = false
+        checkingDisplaySince = nil
+        pendingSince = nil
+        awaitingKeyframe = true
+    }
+
+    /// 最早一帧进入 pending 的时刻；用于「显示层一直不接收」的超时判定。
+    private var pendingSince: TimeInterval?
+
     private func drain() {
         guard !suspended else { return }
+        if !pending.isEmpty, pendingSince == nil { pendingSince = ProcessInfo.processInfo.systemUptime }
         while display.isReadyForMoreMediaData, !pending.isEmpty {
             let (sample, bytes) = pending.removeFirst(); pendingBytes -= bytes
             display.enqueue(sample)
             hasEnqueuedFrame = true
         }
         if pending.isEmpty {
+            pendingSince = nil
             display.stopRequestingMediaData(); requesting = false
         }
+    }
+
+    /// 显示层在后台可能长时间不接收（isReadyForMoreMediaData 一直 false），
+    /// 帧会堆在 pending 里直到 30 帧上限才触发恢复——那时画面已经冻了几十秒，
+    /// 车机早就断开了（实车 540：12:25:11 进后台，12:25:36 起只剩心跳，12:25:28 车机断开）。
+    /// 所以只要最老的一帧等了 2 秒还没被接收，就立刻走一次恢复。
+    func recoverIfPendingTooLong() {
+        guard !suspended, format != nil, let since = pendingSince else { return }
+        let waited = ProcessInfo.processInfo.systemUptime - since
+        guard waited >= 2.0 else { return }
+        guard ProcessInfo.processInfo.systemUptime - lastRecovery >= 2.0 else { return }
+        onLog?(CWL("显示层 {1} 秒未接收帧，强制恢复解码", [String(format: "%.1f", waited)]))
+        pendingSince = nil
+        recover(reason: CWL("后台显示层停滞"))
     }
 
     // Each UITouch keeps a small id from touchesBegan to touchesEnded, so a finger keeps its HID slot.
