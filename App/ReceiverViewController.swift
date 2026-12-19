@@ -26,6 +26,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let transportProbe = DirectAccessoryTransport()
     /// CoreAccessories 的同步 XPC 专走这条队列，绝不允许在主线程上调 start/stop。
     private let startProbeQueue = DispatchQueue(label: "com.Jan.Crelay.coreaccessories.xpc", qos: .userInitiated)
+    /// 后台期间每 2 秒检查一次解码器是否停滞（见 startBackgroundDecodeWatchdog）。
+    private var backgroundDecodeWatchdog: Timer?
     /// CarLife 模式下：握手先行，收到 0x8001 后才请求 CarPlay 视频源（3 秒兜底）。
     private var carPlayRequestPending = false
     private let controlBrowser = CarPlayControlBrowser()
@@ -3028,6 +3030,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         skippedLocalVideo = false
         videoActions.isHidden = true; controlBar.isHidden = true
         displayedVideo = false; didRequestImmediatePiP = false
+        stopBackgroundDecodeWatchdog()
         receiver.onListening = nil; bluetooth.stop(); sameDevice.stop(); controlBrowser.stop(); receiver.stop()
         receiverBrowser.stop()
         modeControl.isEnabled = true
@@ -3425,7 +3428,23 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         videoSurface.resumeAfterBackground(skippedFrames: skippedLocalVideo)
         skippedLocalVideo = false
     }
+    /// 后台期间周期性检查解码器是否停滞。iOS 停解码器不一定发通知，
+    /// 帧会堆在显示层里出不去（实车 540：进后台后解码归零，车机 36 秒后断开）。
+    private func startBackgroundDecodeWatchdog() {
+        stopBackgroundDecodeWatchdog()
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self, self.running else { return }
+            self.videoSurface.recoverIfPendingTooLong()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        backgroundDecodeWatchdog = timer
+    }
+    private func stopBackgroundDecodeWatchdog() {
+        backgroundDecodeWatchdog?.invalidate()
+        backgroundDecodeWatchdog = nil
+    }
     @objc private func foregrounded() {
+        stopBackgroundDecodeWatchdog()
         ensureInstrumentAutoStartTimer()
         refreshNetworkAddresses()
         guard running else {
@@ -3446,6 +3465,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // before deciding the session cannot survive in the background.
         if keepAliveSwitch.isOn, !keepAlive.isRunning, keepAlive.start() { log(CWL("后台保持在进入后台时重试成功")) }
         if canRunInBackground {
+            // iOS 进后台会停掉视频解码器，且不保证发通知（实车 540：进后台 18 秒后解码归零，
+            // 车机收不到画面 36 秒后断开 USB）。主动让解码管线进入「等关键帧」状态，
+            // 并请求一次关键帧，让恢复发生在我们自己的节奏里而不是等系统通知。
+            videoSurface.prepareForBackground()
+            skippedLocalVideo = true
+            startBackgroundDecodeWatchdog()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.running else { return }
+                self.receiver.requestKeyFrame(reason: CWL("进入后台恢复解码"))
+            }
             log(keepAlive.isRunning ? CWL("App 已进入后台，CarPlay 继续运行") : CWL("App 已进入后台，由画中画保持运行"))
         } else {
             log(CWL("App 已进入后台且没有画中画或后台保持，iOS 会挂起 App，已停止 CarPlay"))
