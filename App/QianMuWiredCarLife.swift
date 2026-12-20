@@ -1884,10 +1884,12 @@ final class WiredCarLifeOutput {
         guard handshakeRetries < 3, !handshakeComplete else { return }
         handshakeRetries += 1
         let attempt = handshakeRetries
-        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let timer = DispatchSource.makeTimerSource(queue: timerQueue)
         timer.schedule(deadline: .now() + 3.0)
         timer.setEventHandler { [weak self] in
-            guard let self, self.shouldRun, !self.handshakeComplete else { return }
+            // 只在「本会话收到过 0x8001 且握手未完成」时重发；
+            // 用户停止后 sawHeadUnitReady 会被清掉，定时器自然失效。
+            guard let self, self.sawHeadUnitReady, !self.handshakeComplete else { return }
             guard self.handshakeBatchSent > 0 else { return }
             self.onLog?("有线 CarLife：3 秒内未收到车机心跳 0x8043，重发握手序列（第 \(attempt) 次）")
             self.sendHandshakeSequence()
