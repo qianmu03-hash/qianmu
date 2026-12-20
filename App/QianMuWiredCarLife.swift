@@ -1343,6 +1343,9 @@ final class WiredCarLifeOutput {
     private var headUnitReadyCount = 0
     /// 已发送的握手批次数（用于变体阶梯与前两批的详细日志）。
     private var handshakeBatchSent = 0
+    /// 握手重发次数与定时器（见 scheduleHandshakeRetry）。
+    private var handshakeRetries = 0
+    private var handshakeRetryTimer: DispatchSourceTimer?
     /// 车机是否已广播过 0x8001（跨线程只读布尔，供上层决定 CarPlay 请求时机）。
     private(set) var sawHeadUnitReady = false
     /// 输入帧计数（前 5 帧全打日志）。
@@ -1607,6 +1610,7 @@ final class WiredCarLifeOutput {
                 self.headUnitReadyCount = 0
                 self.handshakeBatchSent = 0
                 self.capabilityBatchSent = false
+                self.handshakeRetries = 0
                 self.keepaliveEchoes = 0
                 self.waitingForKeyframe = true
                 self.handshakeComplete = false
@@ -1637,6 +1641,7 @@ final class WiredCarLifeOutput {
         // 是否等车机广播（否则上次会话的残留值会让握手先行被跳过）。
         sawHeadUnitReady = false
         headUnitReadyCount = 0
+        handshakeRetries = 0
         videoBacklogLock.lock()
         videoBacklog = 0
         videoBacklogLock.unlock()
@@ -1733,6 +1738,7 @@ final class WiredCarLifeOutput {
         case WCLCommand.heartbeat.slotIndex:
             // [确认] 0x8043 是车机心跳，收到就发能力批次（仅一次）并起 1s 心跳。
             onLog?("有线 CarLife：收到车机心跳 0x8043（负载 \(f.payload.count) 字节）")
+            handshakeRetryTimer?.cancel(); handshakeRetryTimer = nil
             sendCapabilityBatch()
             startHeartbeat()
         default:
@@ -1866,6 +1872,28 @@ final class WiredCarLifeOutput {
         // 0x001B 在握手阶段是空载荷（1.7.7 传 nil Data），音频参数等真正起播时再发。
         sendControl(.sync, payload: Data(), channel: 3)
         sendControl(.screenOn, payload: Data(), channel: 3)
+        // 实车 17:41:07：车机收到握手后只重复 media keepalive（每秒一次，共 5 次），
+        // 从不发 0x8043 / 0x8003，握手永远不完成，屏幕停在「请重新点击手机端CarLife」。
+        // 3 秒内没等到 0x8043 就重发一次握手序列，最多 3 次。
+        scheduleHandshakeRetry()
+    }
+
+    /// 握手重发：发出握手序列后 3 秒内没收到 0x8043 就再发一次。
+    private func scheduleHandshakeRetry() {
+        handshakeRetryTimer?.cancel()
+        guard handshakeRetries < 3, !handshakeComplete else { return }
+        handshakeRetries += 1
+        let attempt = handshakeRetries
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 3.0)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.shouldRun, !self.handshakeComplete else { return }
+            guard self.handshakeBatchSent > 0 else { return }
+            self.onLog?("有线 CarLife：3 秒内未收到车机心跳 0x8043，重发握手序列（第 \(attempt) 次）")
+            self.sendHandshakeSequence()
+        }
+        handshakeRetryTimer = timer
+        timer.resume()
     }
 
     /// 按原始命令码发控制帧（枚举里名字与 1.7.7 语义不完全对应，直接用码更稳）。
@@ -2466,6 +2494,8 @@ extension WiredCarLifeOutput {
         stopLyricMarquee()
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
+        handshakeRetryTimer?.cancel()
+        handshakeRetryTimer = nil
         capabilityBatchSent = false
         heartbeatCounter = 0
         transport.cancelReconnect()
