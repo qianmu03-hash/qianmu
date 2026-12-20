@@ -2752,11 +2752,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                                 self.log("有线 CarLife：握手先行 —— 现在请求 CarPlay 视频源")
                                 fire()
                             }
-                            self.log("有线 CarLife：等待车机广播 0x8001，收到后再请求 CarPlay（3 秒超时兜底）")
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                            self.log("有线 CarLife：等待车机广播 0x8001，收到后再请求 CarPlay（10 秒超时兜底）")
+                            // 实车 17:41:07：0x8001 在 5.84 秒才到，3 秒兜底提前放行 CarPlay，
+                            // 车机的 CarLife 状态机卡住（只回 keepalive、从不发 0x8043），
+                            // 握手永不完成，屏幕停在「请重新点击手机端CarLife」。
+                            // 14 次启动里 0x8001 有三次超过 3 秒（5.13 / 5.84 / 13.96），
+                            // 所以把兜底放宽到 10 秒，让它覆盖绝大多数慢启动。
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
                                 guard let self, self.running, self.carPlayRequestPending else { return }
                                 self.carPlayRequestPending = false
-                                self.log("有线 CarLife：3 秒未收到 0x8001，退回立即请求 CarPlay 唤醒车机")
+                                self.log("有线 CarLife：10 秒未收到 0x8001，退回立即请求 CarPlay 唤醒车机")
                                 fire()
                             }
                         }
