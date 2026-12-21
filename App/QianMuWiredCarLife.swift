@@ -1616,6 +1616,18 @@ final class WiredCarLifeOutput {
                 self.handshakeComplete = false
                 self.lastDisplayParamsSent = nil
             }
+            // 车机断开（.waitingForAccessory）或会话关闭（.closed）：停心跳、复位推流标志。
+            // 否则心跳定时器会一直往已关闭的流里写（实车 current(13).log：车机断开后
+            // 26 分钟里每秒「待发超时丢弃 + 写入失败」循环 1563 次，画面时有时无）。
+            if s == .waitingForAccessory || s == .closed {
+                self.streaming = false
+                self.handshakeComplete = false
+                self.waitingForKeyframe = false
+                self.heartbeatTimer?.cancel()
+                self.heartbeatTimer = nil
+                self.handshakeRetryTimer?.cancel()
+                self.handshakeRetryTimer = nil
+            }
             self.onLog?("有线 CarLife：\(s.rawValue)")
             self.delegate?.wiredCarLifeDidUpdateState(s.rawValue)
         }
