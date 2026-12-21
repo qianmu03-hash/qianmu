@@ -896,6 +896,10 @@ final class WiredCarLifeTransport: NSObject, StreamDelegate {
         session = nil
         accessory = nil
         readBuffer.removeAll()
+        // 旧会话的待发字节（半截视频帧/旧心跳）必须清掉：车机重连后这些字节会被
+        // 写进新会话开头，车机解析器在 H.264 中间读到帧头 → 复位 → 0x8001 重播，
+        // 表现就是画面一会有一会没有（current(13).log 里这类循环）。
+        flushPendingSends()
         state = .waitingForAccessory
         if shouldRun { scheduleDiscoveryRetry() }
     }
